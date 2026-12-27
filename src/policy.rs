@@ -156,6 +156,23 @@ pub fn validate_ship_channel(platform: Platform, channel: Channel) -> anyhow::Re
     }
 }
 
+pub fn validate_ship_install(platform: Platform, channel: Channel) -> anyhow::Result<()> {
+    validate_ship_channel(platform, channel)?;
+    match (platform, channel) {
+        (Platform::MacOs, Channel::AppStore) => {
+            anyhow::bail!(
+                "`--install` is not supported for macOS `app-store` packages (.pkg); use `--channel developer-id` or `--channel development` to install locally, or `--upload` for TestFlight / App Store"
+            )
+        }
+        (Platform::Ios, Channel::AppStore) => {
+            anyhow::bail!(
+                "`--install` is not supported for iOS `app-store` packages (.ipa); use `--channel adhoc` or `--channel development` to install onto a connected device, or `--upload` for TestFlight / App Store"
+            )
+        }
+        _ => Ok(()),
+    }
+}
+
 pub fn ci_supports(platform: Platform, channel: Channel) -> bool {
     matches!(
         (platform, channel),
@@ -372,5 +389,18 @@ mod tests {
         assert!(validate_ship_channel(Platform::Ios, Channel::Adhoc).is_ok());
         assert!(validate_ship_channel(Platform::Ios, Channel::DeveloperId).is_err());
         assert!(validate_ship_channel(Platform::MacOs, Channel::Adhoc).is_err());
+    }
+
+    #[test]
+    fn validate_ship_install_allows_local_installable_channels_only() {
+        assert!(validate_ship_install(Platform::MacOs, Channel::DeveloperId).is_ok());
+        assert!(validate_ship_install(Platform::MacOs, Channel::Development).is_ok());
+        assert!(validate_ship_install(Platform::Ios, Channel::Adhoc).is_ok());
+        assert!(validate_ship_install(Platform::Ios, Channel::Development).is_ok());
+
+        assert!(validate_ship_install(Platform::MacOs, Channel::AppStore).is_err());
+        assert!(validate_ship_install(Platform::Ios, Channel::AppStore).is_err());
+        assert!(validate_ship_install(Platform::Ios, Channel::DeveloperId).is_err());
+        assert!(validate_ship_install(Platform::MacOs, Channel::Adhoc).is_err());
     }
 }

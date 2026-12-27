@@ -1,6 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
 use base64::Engine;
@@ -863,6 +865,192 @@ pub fn upload_to_app_store(
     Ok(())
 }
 
+static INSTALL_SEQ: AtomicU64 = AtomicU64::new(0);
+
+fn next_unique_suffix() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = INSTALL_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{nanos}-{seq}", std::process::id())
+}
+
+struct MountGuard {
+    mountpoint: PathBuf,
+    mounted: bool,
+}
+
+impl Drop for MountGuard {
+    fn drop(&mut self) {
+        if self.mounted {
+            let status = Command::new("hdiutil")
+                .args(["detach", &self.mountpoint.to_string_lossy()])
+                .output();
+            let ok = status.as_ref().is_ok_and(|o| o.status.success());
+            if !ok {
+                let _ = Command::new("hdiutil")
+                    .args(["detach", "-force", &self.mountpoint.to_string_lossy()])
+                    .output();
+            }
+        }
+        let _ = fs::remove_dir(&self.mountpoint);
+    }
+}
+
+/// Install a macOS `.dmg` or `.app` artifact into `/Applications`, atomically
+/// replacing any existing bundle of the same name.
+pub fn install_macos_artifact(artifact: &Path) -> Result<PathBuf> {
+    install_macos_artifact_into(artifact, Path::new("/Applications"))
+}
+
+pub(crate) fn install_macos_artifact_into(artifact: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    match artifact.extension().and_then(|e| e.to_str()) {
+        Some("dmg") => install_macos_dmg_into(artifact, dest_dir),
+        Some("app") => install_macos_app_bundle(artifact, dest_dir),
+        _ => bail!(
+            "cannot install macOS artifact `{}`: expected a `.dmg` or `.app` bundle",
+            artifact.display()
+        ),
+    }
+}
+
+fn install_macos_dmg_into(dmg: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    if !dmg.is_file() {
+        bail!("DMG file not found: {}", dmg.display());
+    }
+    let mountpoint = temp_keychain_dir().join(format!("apple-ship-mount-{}", next_unique_suffix()));
+    fs::create_dir_all(&mountpoint)
+        .with_context(|| format!("failed to create mountpoint {}", mountpoint.display()))?;
+    let mut guard = MountGuard {
+        mountpoint: mountpoint.clone(),
+        mounted: false,
+    };
+
+    run(
+        "hdiutil",
+        &[
+            "attach",
+            "-readonly",
+            "-nobrowse",
+            "-noautoopen",
+            "-mountpoint",
+            &mountpoint.to_string_lossy(),
+            &dmg.to_string_lossy(),
+        ],
+    )
+    .with_context(|| format!("failed to mount {}", dmg.display()))?;
+    guard.mounted = true;
+
+    let src_app = find_app_in_dir(&mountpoint)
+        .with_context(|| format!("no .app bundle found inside {}", dmg.display()))?;
+    install_macos_app_bundle(&src_app, dest_dir)
+}
+
+fn find_app_in_dir(dir: &Path) -> Result<PathBuf> {
+    let mut apps: Vec<PathBuf> = fs::read_dir(dir)
+        .with_context(|| format!("failed to read directory {}", dir.display()))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension().and_then(|e| e.to_str()) == Some("app")
+                && fs::symlink_metadata(p)
+                    .map(|m| m.is_dir())
+                    .unwrap_or(false)
+        })
+        .collect();
+    apps.sort();
+    apps.into_iter()
+        .next()
+        .with_context(|| format!("no .app bundle found in {}", dir.display()))
+}
+
+fn install_macos_app_bundle(src_app: &Path, dest_dir: &Path) -> Result<PathBuf> {
+    if !src_app.is_dir() || src_app.extension().and_then(|e| e.to_str()) != Some("app") {
+        bail!("app bundle directory not found: {}", src_app.display());
+    }
+    let app_name = src_app
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("app bundle path has no valid UTF-8 file name")?;
+
+    fs::create_dir_all(dest_dir)
+        .with_context(|| format!("failed to prepare destination {}", dest_dir.display()))?;
+
+    let dest_app = dest_dir.join(app_name);
+    if dest_app.exists() {
+        if let (Ok(src_canon), Ok(dest_canon)) =
+            (fs::canonicalize(src_app), fs::canonicalize(&dest_app))
+        {
+            if src_canon == dest_canon {
+                return Ok(dest_app);
+            }
+        }
+    }
+
+    let suffix = next_unique_suffix();
+    let staging_app = dest_dir.join(format!(".{app_name}.apple-ship-staging-{suffix}"));
+    let backup_app = dest_dir.join(format!(".{app_name}.apple-ship-backup-{suffix}"));
+
+    if let Err(err) = run(
+        "ditto",
+        &[&src_app.to_string_lossy(), &staging_app.to_string_lossy()],
+    ) {
+        let _ = fs::remove_dir_all(&staging_app);
+        return Err(err).with_context(|| {
+            format!(
+                "failed to copy {} into {} (check write permissions on {})",
+                src_app.display(),
+                dest_dir.display(),
+                dest_dir.display()
+            )
+        });
+    }
+
+    let had_existing = fs::symlink_metadata(&dest_app).is_ok();
+    if had_existing {
+        if let Err(err) = fs::rename(&dest_app, &backup_app) {
+            let _ = fs::remove_dir_all(&staging_app);
+            return Err(err).with_context(|| {
+                format!(
+                    "failed to replace existing {} (check write permissions on {})",
+                    dest_app.display(),
+                    dest_dir.display()
+                )
+            });
+        }
+    }
+
+    if let Err(err) = fs::rename(&staging_app, &dest_app) {
+        if had_existing {
+            let _ = fs::rename(&backup_app, &dest_app);
+        }
+        let _ = fs::remove_dir_all(&staging_app);
+        return Err(err).with_context(|| {
+            format!("failed to move installed app into {}", dest_app.display())
+        });
+    }
+
+    if had_existing {
+        let remove_res = if fs::symlink_metadata(&backup_app)
+            .map(|m| m.is_dir())
+            .unwrap_or(false)
+        {
+            fs::remove_dir_all(&backup_app)
+        } else {
+            fs::remove_file(&backup_app)
+        };
+        if let Err(err) = remove_res {
+            eprintln!(
+                "warning: failed to remove previous bundle backup {}: {err}",
+                backup_app.display()
+            );
+        }
+    }
+
+    Ok(dest_app)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -911,5 +1099,100 @@ mod tests {
         assert!(is_pid_alive(std::process::id()));
         // PID 99_999_999 cannot exist on macOS (PID_MAX is 99999).
         assert!(!is_pid_alive(99_999_999));
+    }
+
+    #[test]
+    fn install_macos_artifact_rejects_unsupported_extension() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pkg = tmp.path().join("Demo.pkg");
+        fs::write(&pkg, b"pkg").unwrap();
+        let err = install_macos_artifact_into(&pkg, tmp.path()).unwrap_err();
+        assert!(err.to_string().contains("expected a `.dmg` or `.app`"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_macos_artifact_installs_app_and_replaces_existing_cleanly() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dest_dir = tmp.path().join("Applications");
+        fs::create_dir_all(&dest_dir).unwrap();
+
+        // Pre-populate an existing installation with a stale file to ensure full replacement.
+        let existing = dest_dir.join("Demo.app");
+        fs::create_dir_all(existing.join("Contents/MacOS")).unwrap();
+        fs::write(existing.join("Contents/stale.txt"), "old").unwrap();
+
+        // Build a fresh .app bundle containing an executable and a framework symlink.
+        let src_app = tmp.path().join("src/Demo.app");
+        let macos_dir = src_app.join("Contents/MacOS");
+        let versions_dir = src_app.join("Contents/Frameworks/Foo.framework/Versions");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::create_dir_all(versions_dir.join("A")).unwrap();
+        let exe = macos_dir.join("Demo");
+        fs::write(&exe, "#!/bin/sh\necho new\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink("A", versions_dir.join("Current")).unwrap();
+
+        let installed = install_macos_artifact_into(&src_app, &dest_dir).unwrap();
+        assert_eq!(installed, existing);
+        assert!(!installed.join("Contents/stale.txt").exists());
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/MacOS/Demo")).unwrap(),
+            "#!/bin/sh\necho new\n"
+        );
+        let mode = fs::metadata(installed.join("Contents/MacOS/Demo"))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o755, 0o755);
+        let link = installed.join("Contents/Frameworks/Foo.framework/Versions/Current");
+        assert!(fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert_eq!(fs::read_link(&link).unwrap(), Path::new("A"));
+
+        // Verify no staging or backup leftovers remain in dest_dir.
+        let entries: Vec<String> = fs::read_dir(&dest_dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .collect();
+        assert_eq!(entries, vec!["Demo.app"]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn install_macos_artifact_mounts_dmg_and_installs_app_bundle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let src_app = tmp.path().join("Demo.app");
+        let macos_dir = src_app.join("Contents/MacOS");
+        fs::create_dir_all(&macos_dir).unwrap();
+        fs::write(
+            src_app.join("Contents/Info.plist"),
+            r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict><key>CFBundleName</key><string>Demo</string></dict></plist>
+"#,
+        )
+        .unwrap();
+        let exe = macos_dir.join("Demo");
+        fs::write(&exe, "#!/bin/sh\necho from-dmg\n").unwrap();
+        fs::set_permissions(&exe, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let dmg = tmp.path().join("Demo.dmg");
+        create_dmg(&src_app, &dmg, "Demo").unwrap();
+
+        let dest_dir = tmp.path().join("Applications");
+        let installed = install_macos_artifact_into(&dmg, &dest_dir).unwrap();
+        assert_eq!(installed, dest_dir.join("Demo.app"));
+        assert_eq!(
+            fs::read_to_string(installed.join("Contents/MacOS/Demo")).unwrap(),
+            "#!/bin/sh\necho from-dmg\n"
+        );
     }
 }

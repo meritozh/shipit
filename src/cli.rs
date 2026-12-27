@@ -122,6 +122,8 @@ pub fn run() -> Result<()> {
             channel,
             kind,
             upload,
+            install,
+            device,
             no_sync,
             create_cert,
             bump_build,
@@ -132,6 +134,8 @@ pub fn run() -> Result<()> {
             channel,
             kind,
             upload,
+            install,
+            device_query: device,
             sync: !no_sync,
             create_cert,
             bump_build,
@@ -260,7 +264,7 @@ enum Commands {
         #[arg(long)]
         no_launch: bool,
     },
-    /// Build, sign, package, and optionally upload/notarize locally using the vault
+    /// Build, sign, package, and optionally upload/notarize or install locally using the vault
     Ship {
         /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
@@ -274,6 +278,12 @@ enum Commands {
         /// Upload App Store builds (.pkg / .ipa) to App Store Connect / TestFlight
         #[arg(long)]
         upload: bool,
+        /// Install the built package locally (/Applications on macOS, connected physical device on iOS)
+        #[arg(long)]
+        install: bool,
+        /// Target iOS device name, UDID, or CoreDevice identifier (used with --install on iOS)
+        #[arg(long)]
+        device: Option<String>,
         /// Use existing Vault certs/profiles without contacting App Store Connect first
         #[arg(long)]
         no_sync: bool,
@@ -692,5 +702,54 @@ mod tests {
             "app-store"
         ])
         .is_err());
+    }
+
+    #[test]
+    fn ship_accepts_install_and_device_flags() {
+        let cli = Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform",
+            "macos",
+            "--channel",
+            "developer-id",
+            "--install",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Ship {
+                install, device, ..
+            } => {
+                assert!(install);
+                assert_eq!(device, None);
+            }
+            _ => panic!("expected Ship command"),
+        }
+
+        let cli_ios = Cli::try_parse_from([
+            "apple-ship",
+            "ship",
+            "--platform",
+            "ios",
+            "--channel",
+            "adhoc",
+            "--install",
+            "--device",
+            "My iPhone",
+        ])
+        .unwrap();
+        match cli_ios.command {
+            Commands::Ship {
+                platform,
+                install,
+                device,
+                ..
+            } => {
+                assert_eq!(platform, vec![Platform::Ios]);
+                assert!(install);
+                assert_eq!(device.as_deref(), Some("My iPhone"));
+            }
+            _ => panic!("expected Ship command"),
+        }
     }
 }

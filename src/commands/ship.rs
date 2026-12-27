@@ -6,9 +6,10 @@ use anyhow::{bail, Context, Result};
 use crate::account;
 use crate::bundle::{self, AscKeyCreds, SigningContext};
 use crate::cert::CertRole;
-use crate::commands::{cert, profile};
+use crate::commands::{cert, device as cmd_device, profile};
 use crate::config;
 use crate::detect;
+use crate::device;
 use crate::macos::{self, TempKeychain};
 use crate::manifest::ProjectManifest;
 use crate::policy::{self, Channel, Kind, Platform};
@@ -22,6 +23,8 @@ pub struct ShipOptions {
     pub channel: Channel,
     pub kind: Option<Kind>,
     pub upload: bool,
+    pub install: bool,
+    pub device_query: Option<String>,
     pub sync: bool,
     pub create_cert: bool,
     pub bump_build: bool,
@@ -37,11 +40,26 @@ impl Drop for TempFilesGuard {
     }
 }
 
+fn validate_run_options(platforms: &[Platform], opts: &ShipOptions) -> Result<()> {
+    if opts.device_query.is_some() && !opts.install {
+        bail!("--device can only be used together with --install");
+    }
+    for &platform in platforms {
+        if opts.install {
+            policy::validate_ship_install(platform, opts.channel)?;
+        } else {
+            policy::validate_ship_channel(platform, opts.channel)?;
+        }
+    }
+    Ok(())
+}
+
 pub fn run(opts: ShipOptions) -> Result<()> {
-    let platforms = policy::normalize_platforms(opts.platforms);
+    let platforms = policy::normalize_platforms(opts.platforms.clone());
     if platforms.is_empty() {
         bail!("at least one --platform must be specified");
     }
+    validate_run_options(&platforms, &opts)?;
 
     let cwd = env::current_dir()?;
     let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
@@ -52,6 +70,31 @@ pub fn run(opts: ShipOptions) -> Result<()> {
     };
 
     let (_acc_name, vault) = account::open_vault(opts.account.as_deref())?;
+
+    // If installing onto iOS, discover/select the target physical device up front
+    // so missing/unpaired devices fail fast before bumping build numbers or building,
+    // and ensure the device is registered in ASC before syncing profiles.
+    let ios_target = if opts.install && platforms.contains(&Platform::Ios) {
+        let physical = device::list_physical_ios_devices()?;
+        let target = device::select_device(&physical, opts.device_query.as_deref())?;
+        println!(
+            "device    {} ({})  [{}]",
+            target.name,
+            target.udid,
+            target.model.as_deref().unwrap_or("iOS")
+        );
+        if opts.sync {
+            let asc = vault.asc_client()?;
+            let (_asc_dev, newly_registered) = cmd_device::ensure_device_registered(&asc, &target)?;
+            if newly_registered {
+                println!("asc       registered device {}", target.name);
+            }
+        }
+        Some(target)
+    } else {
+        None
+    };
+
     let artifacts = ship_many_with_vault(
         &root,
         &vault,
@@ -64,6 +107,56 @@ pub fn run(opts: ShipOptions) -> Result<()> {
         opts.bump_build,
         None,
     )?;
+
+    if opts.install {
+        let multi = artifacts.len() > 1;
+        for (platform, artifact) in &artifacts {
+            match platform {
+                Platform::MacOs => {
+                    let name = artifact
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("app");
+                    println!("install   installing {name} into /Applications...");
+                    let installed = macos::install_macos_artifact(artifact).with_context(|| {
+                        if multi {
+                            "failed to install `macos` artifact into /Applications".to_string()
+                        } else {
+                            "failed to install artifact into /Applications".to_string()
+                        }
+                    })?;
+                    if opts.channel == Channel::DeveloperId {
+                        if let Err(err) = macos::staple(&installed) {
+                            eprintln!(
+                                "warning: failed to staple notarization ticket onto {}: {err}",
+                                installed.display()
+                            );
+                        }
+                    }
+                    println!("installed {}", installed.display());
+                }
+                Platform::Ios => {
+                    let target = ios_target
+                        .as_ref()
+                        .expect("iOS target was resolved up front");
+                    println!("install   installing onto {}...", target.name);
+                    device::install_app(target, artifact).with_context(|| {
+                        if multi {
+                            format!("failed to install `ios` artifact onto {}", target.name)
+                        } else {
+                            format!("failed to install artifact onto {}", target.name)
+                        }
+                    })?;
+                    let name = artifact
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("app");
+                    println!("installed {name} on {}", target.name);
+                }
+            }
+        }
+    }
+
     if artifacts.len() == 1 {
         println!("ok        artifact ready at {}", artifacts[0].1.display());
     } else {
@@ -401,5 +494,71 @@ mod tests {
             fs::read_to_string(app_dir.join("nsh.json")).unwrap(),
             orig_nsh
         );
+    }
+
+    #[test]
+    fn validate_run_options_enforces_install_and_device_rules() {
+        let base = |platforms: Vec<Platform>,
+                    channel: Channel,
+                    install: bool,
+                    device: Option<&str>| ShipOptions {
+            account: None,
+            dir: None,
+            platforms,
+            channel,
+            kind: None,
+            upload: false,
+            install,
+            device_query: device.map(str::to_string),
+            sync: true,
+            create_cert: false,
+            bump_build: false,
+        };
+
+        assert!(validate_run_options(
+            &[Platform::MacOs],
+            &base(vec![Platform::MacOs], Channel::DeveloperId, true, None)
+        )
+        .is_ok());
+        assert!(validate_run_options(
+            &[Platform::MacOs],
+            &base(vec![Platform::MacOs], Channel::Development, true, None)
+        )
+        .is_ok());
+        assert!(validate_run_options(
+            &[Platform::Ios],
+            &base(vec![Platform::Ios], Channel::Adhoc, true, Some("My iPhone"))
+        )
+        .is_ok());
+        assert!(validate_run_options(
+            &[Platform::MacOs, Platform::Ios],
+            &base(
+                vec![Platform::MacOs, Platform::Ios],
+                Channel::Development,
+                true,
+                Some("My iPhone")
+            )
+        )
+        .is_ok());
+
+        // --device without --install is rejected.
+        let err = validate_run_options(
+            &[Platform::Ios],
+            &base(vec![Platform::Ios], Channel::Adhoc, false, Some("My iPhone")),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("--device"));
+
+        // --install with app-store is rejected for both macOS and iOS.
+        assert!(validate_run_options(
+            &[Platform::MacOs],
+            &base(vec![Platform::MacOs], Channel::AppStore, true, None)
+        )
+        .is_err());
+        assert!(validate_run_options(
+            &[Platform::Ios],
+            &base(vec![Platform::Ios], Channel::AppStore, true, None)
+        )
+        .is_err());
     }
 }
