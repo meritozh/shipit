@@ -214,34 +214,6 @@ pub fn install_app(device: &LocalDevice, app_or_ipa: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn launch_app(device: &LocalDevice, bundle_id: &str) -> Result<()> {
-    let target = if !device.core_device_id.is_empty() {
-        device.core_device_id.as_str()
-    } else {
-        device.udid.as_str()
-    };
-    let status = Command::new("xcrun")
-        .args([
-            "devicectl",
-            "device",
-            "process",
-            "launch",
-            "--device",
-            target,
-            bundle_id,
-        ])
-        .status()
-        .context("failed to run `xcrun devicectl device process launch`")?;
-    if !status.success() {
-        bail!(
-            "failed to launch {bundle_id} on {} ({})",
-            device.name,
-            device.udid
-        );
-    }
-    Ok(())
-}
-
 fn str_opt(val: Option<&Value>, key: &str) -> Option<String> {
     val?.get(key)?.as_str().map(|s| s.to_string())
 }

@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
 
-use crate::policy::{Kind, Platform};
+use crate::policy::Platform;
 
 pub const WORKFLOW_FILE: &str = ".github/workflows/macos-ship.yml";
 pub const IOS_WORKFLOW_FILE: &str = ".github/workflows/ios-ship.yml";
@@ -20,7 +20,7 @@ pub fn workflow_file(platform: Platform) -> &'static str {
 pub struct RepoLayout {
     /// Git repository root (where `.github/workflows/` lives and where `git` commands run).
     pub repo_root: PathBuf,
-    /// Directory containing the app manifest (`nsh.json`, `Cargo.toml`, `project.yml`, etc.).
+    /// Directory containing the NSH app manifest (`nsh.json` / `Cargo.toml`).
     pub app_dir: PathBuf,
     /// Relative POSIX path of `app_dir` inside `repo_root`, or `None` when `app_dir == repo_root`.
     pub app_rel: Option<String>,
@@ -28,41 +28,16 @@ pub struct RepoLayout {
 
 #[derive(Clone, Debug)]
 pub struct Config {
-    pub kind: Kind,
     pub team_id: String,
     pub bundle_id: String,
     pub product_name: String,
     pub version: String,
     pub build: u64,
-    pub gpui: Option<GpuiConfig>,
-    pub nsh: Option<NshConfig>,
-    pub native: Option<NativeConfig>,
-}
-
-#[derive(Clone, Debug)]
-pub struct GpuiConfig {
-    pub bin: String,
-    pub package: Option<String>,
-    pub cargo_toml: String,
-    pub info_plist: Option<String>,
-    pub icon: Option<String>,
-    pub entitlements: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct NshConfig {
     pub nsh_json: Option<String>,
     pub cargo_toml: Option<String>,
     pub entitlements: Option<String>,
     pub has_updater: bool,
     pub updater_github: Option<String>,
-}
-
-#[derive(Clone, Debug)]
-pub struct NativeConfig {
-    pub project: Option<String>,
-    pub workspace: Option<String>,
-    pub scheme: String,
 }
 
 pub fn find_root(start: &Path) -> Result<PathBuf> {
@@ -78,13 +53,12 @@ pub fn find_root(start: &Path) -> Result<PathBuf> {
     }
 }
 
-/// Resolve the Git repository root and the app directory.
+/// Resolve the Git repository root and the NSH app directory.
 ///
 /// - If `explicit_dir` is provided (and non-empty), resolve it relative to `cwd` (falling back
 ///   to `repo_root`) and require that it is a directory inside `repo_root`.
-/// - If `explicit_dir` is omitted and `cwd` is a subdirectory containing an app manifest
-///   (`nsh.json`, `project.yml`, `*.xcodeproj`, `*.xcworkspace`, or a GPUI/NSH `Cargo.toml`),
-///   use `cwd` automatically; otherwise fall back to `repo_root`.
+/// - If `explicit_dir` is omitted and `cwd` is a subdirectory containing an NSH app manifest
+///   (`nsh.json` or an NSH `Cargo.toml`), use `cwd` automatically; otherwise fall back to `repo_root`.
 pub fn resolve_layout(cwd: &Path, explicit_dir: Option<&Path>) -> Result<RepoLayout> {
     let cwd_canon = cwd.canonicalize().unwrap_or_else(|_| cwd.to_path_buf());
     let repo_root = find_root(&cwd_canon)?;
@@ -145,9 +119,9 @@ pub fn resolve_layout(cwd: &Path, explicit_dir: Option<&Path>) -> Result<RepoLay
     })
 }
 
-/// If the repo root itself is not an app, inspect generated shipping workflows
-/// for a unique configured `dir:` so commands like `release`, `deploy`, `ship`,
-/// and `profile sync` work from the repo root without repeating `--dir`.
+/// If the repo root itself is not an NSH app, inspect generated shipping workflows
+/// for a unique configured `dir:` so commands like `release`, `ship`, and
+/// `profile sync` work from the repo root without repeating `--dir`.
 fn workflow_configured_dir(repo_root: &Path) -> Option<PathBuf> {
     let mut dirs = Vec::new();
     for wf in [WORKFLOW_FILE, IOS_WORKFLOW_FILE] {
@@ -169,25 +143,14 @@ fn workflow_configured_dir(repo_root: &Path) -> Option<PathBuf> {
 }
 
 fn has_app_marker(dir: &Path) -> bool {
-    if dir.join("nsh.json").is_file() || dir.join("project.yml").is_file() {
+    if dir.join("nsh.json").is_file() {
         return true;
-    }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if let Some(ext) = entry.path().extension().and_then(|e| e.to_str()) {
-                if ext == "xcodeproj" || ext == "xcworkspace" {
-                    return true;
-                }
-            }
-        }
     }
     if let Ok(text) = fs::read_to_string(dir.join("Cargo.toml")) {
         if text.lines().any(|line| {
             let l = line.trim();
             !l.starts_with('#')
-                && (l.starts_with("gpui")
-                    || l.contains("gpui =")
-                    || l.starts_with("nsh-core")
+                && (l.starts_with("nsh-core")
                     || l.starts_with("nsh-base")
                     || l.starts_with("nsh-app"))
         }) {
@@ -195,26 +158,6 @@ fn has_app_marker(dir: &Path) -> bool {
         }
     }
     false
-}
-
-impl Config {
-    pub fn gpui(&self) -> Result<&GpuiConfig> {
-        self.gpui
-            .as_ref()
-            .context("missing GPUI configuration for kind = \"gpui\"")
-    }
-
-    pub fn nsh(&self) -> Result<&NshConfig> {
-        self.nsh
-            .as_ref()
-            .context("missing NSH configuration for kind = \"nsh\"")
-    }
-
-    pub fn native(&self) -> Result<&NativeConfig> {
-        self.native
-            .as_ref()
-            .context("missing native configuration for kind = \"native\"")
-    }
 }
 
 #[cfg(test)]

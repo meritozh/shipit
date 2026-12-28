@@ -12,7 +12,7 @@ use crate::detect;
 use crate::device;
 use crate::macos::{self, TempKeychain};
 use crate::manifest::ProjectManifest;
-use crate::policy::{self, Channel, Kind, Platform};
+use crate::policy::{self, Channel, Platform};
 use crate::stamp;
 use crate::vault::{self, Vault, VaultProfile};
 
@@ -21,7 +21,6 @@ pub struct ShipOptions {
     pub dir: Option<PathBuf>,
     pub platforms: Vec<Platform>,
     pub channel: Channel,
-    pub kind: Option<Kind>,
     pub upload: bool,
     pub install: bool,
     pub device_query: Option<String>,
@@ -64,10 +63,7 @@ pub fn run(opts: ShipOptions) -> Result<()> {
     let cwd = env::current_dir()?;
     let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
     let root = layout.app_dir;
-    let kind = match opts.kind {
-        Some(k) => k,
-        None => detect::detect_kind(&root)?,
-    };
+    detect::ensure_nsh(&root)?;
 
     let (_acc_name, vault) = account::open_vault(opts.account.as_deref())?;
 
@@ -100,7 +96,6 @@ pub fn run(opts: ShipOptions) -> Result<()> {
         &vault,
         &platforms,
         opts.channel,
-        kind,
         opts.sync,
         opts.create_cert,
         opts.upload,
@@ -178,14 +173,13 @@ pub fn run(opts: ShipOptions) -> Result<()> {
 ///
 /// When `wipe_vault_before_build` is `Some(dir)` (used in CI), the checked-out vault directory
 /// is deleted immediately after loading the needed cert(s), profiles, and API key into memory /
-/// `TempKeychain` — before invoking any build tool (`cargo`, `nsh`, `xcodebuild`) or hooks.
+/// `TempKeychain` — before invoking any build tool (`cargo`, `nsh`) or hooks.
 #[allow(clippy::too_many_arguments)]
 pub fn ship_many_with_vault(
     root: &Path,
     vault: &Vault,
     platforms: &[Platform],
     channel: Channel,
-    kind: Kind,
     sync_with_asc: bool,
     allow_create_dev_id: bool,
     upload: bool,
@@ -199,7 +193,7 @@ pub fn ship_many_with_vault(
 
     let manifest = vault.read_manifest()?;
     let p8_pem = vault.read_api_key_p8()?;
-    let mut cfg = detect::resolve_config(root, kind, &manifest.team_id)?;
+    let mut cfg = detect::resolve_config(root, &manifest.team_id)?;
     let project_manifest = ProjectManifest::load(root)?;
     for &platform in &platforms {
         policy::validate_ship_channel(platform, channel)?;
@@ -344,18 +338,18 @@ pub fn ship_many_with_vault(
                 .then(|| installer_identity.clone())
                 .flatten(),
             profiles,
-            asc_key: Some(asc_key.clone()),
+            asc_key: asc_key.clone(),
         };
 
         if cfg.build > 0 {
             println!(
-                "shipping  {} v{} (build {}, {})  platform={platform}  channel={channel}  team={}",
-                cfg.product_name, cfg.version, cfg.build, cfg.kind, cfg.team_id
+                "shipping  {} v{} (build {})  platform={platform}  channel={channel}  team={}",
+                cfg.product_name, cfg.version, cfg.build, cfg.team_id
             );
         } else {
             println!(
-                "shipping  {} v{} ({})  platform={platform}  channel={channel}  team={}",
-                cfg.product_name, cfg.version, cfg.kind, cfg.team_id
+                "shipping  {} v{}  platform={platform}  channel={channel}  team={}",
+                cfg.product_name, cfg.version, cfg.team_id
             );
         }
         let artifact = match bundle::ship(root, &cfg, platform, channel, &ctx, &project_manifest) {
@@ -480,7 +474,6 @@ mod tests {
             &vault,
             &[Platform::MacOs, Platform::Ios],
             Channel::DeveloperId,
-            Kind::Nsh,
             false,
             false,
             false,
@@ -506,7 +499,6 @@ mod tests {
             dir: None,
             platforms,
             channel,
-            kind: None,
             upload: false,
             install,
             device_query: device.map(str::to_string),

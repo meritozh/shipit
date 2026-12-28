@@ -5,12 +5,10 @@ use anyhow::Result;
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
-use crate::commands::{
-    account, cert, ci, deploy, dev, device, profile, refresh, release, setup, ship,
-};
+use crate::commands::{account, cert, ci, dev, device, profile, refresh, release, setup, ship};
 use crate::config;
 use crate::detect;
-use crate::policy::{Channel, Kind, Platform};
+use crate::policy::{Channel, Platform};
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
@@ -49,15 +47,10 @@ pub fn run() -> Result<()> {
                 path,
                 password_stdin,
             } => cert::import(global_account.as_deref(), path, password_stdin),
-            CertCommands::Sync {
-                cert_type,
-                create,
-                install,
-            } => cert::sync(cert::SyncOptions {
+            CertCommands::Sync { cert_type, create } => cert::sync(cert::SyncOptions {
                 account: global_account,
                 cert_type,
                 create,
-                install,
             }),
             CertCommands::Revoke { id } => cert::revoke(global_account.as_deref(), &id),
         },
@@ -76,8 +69,6 @@ pub fn run() -> Result<()> {
                 channel,
                 bundle_id,
                 name,
-                kind,
-                install,
                 create_cert,
                 force,
             } => profile::sync(profile::SyncOptions {
@@ -87,8 +78,6 @@ pub fn run() -> Result<()> {
                 channel,
                 bundle_id,
                 app_name: name,
-                kind,
-                install,
                 create_cert,
                 force,
             }),
@@ -104,23 +93,9 @@ pub fn run() -> Result<()> {
             no_hooks,
             args,
         }),
-        Commands::Deploy {
-            platform,
-            device,
-            kind,
-            no_launch,
-        } => deploy::run(deploy::DeployOptions {
-            account: global_account,
-            dir: global_dir,
-            platforms: platform,
-            device_query: device,
-            kind,
-            no_launch,
-        }),
         Commands::Ship {
             platform,
             channel,
-            kind,
             upload,
             install,
             device,
@@ -132,7 +107,6 @@ pub fn run() -> Result<()> {
             dir: global_dir,
             platforms: platform,
             channel,
-            kind,
             upload,
             install,
             device_query: device,
@@ -143,43 +117,28 @@ pub fn run() -> Result<()> {
         Commands::Setup {
             platform,
             channel,
-            cert,
             vault_key,
             create_cert,
             clean,
-            kind,
-            password_stdin,
-            apple_id,
-            api_key,
-            api_issuer,
         } => setup::run(setup::Options {
             account: global_account,
             dir: global_dir,
             platforms: platform,
             channel,
-            cert,
             vault_key,
             create_cert,
             clean,
-            kind,
-            password_stdin,
-            apple_id,
-            api_key,
-            api_issuer,
         }),
-        Commands::Refresh {
-            platform,
-            kind,
-            channel,
-        } => refresh::run(platform, kind, channel, global_dir.as_deref()),
-        Commands::Release { spec, kind } => release::run(&spec, kind, global_dir.as_deref()),
+        Commands::Refresh { platform, channel } => {
+            refresh::run(platform, channel, global_dir.as_deref())
+        }
+        Commands::Release { spec } => release::run(&spec, global_dir.as_deref()),
         Commands::Ci {
             platform,
             channel,
-            kind,
             no_upload,
-        } => ci::run(platform, channel, kind, !no_upload, global_dir.as_deref()),
-        Commands::WarmCache { kind } => ci::warm_cache(kind, global_dir.as_deref()),
+        } => ci::run(platform, channel, !no_upload, global_dir.as_deref()),
+        Commands::WarmCache => ci::warm_cache(global_dir.as_deref()),
         Commands::NshVersion => {
             let cwd = env::current_dir()?;
             let app_dir = config::resolve_layout(&cwd, global_dir.as_deref())
@@ -201,7 +160,7 @@ pub fn run() -> Result<()> {
 #[derive(Parser)]
 #[command(
     name = "apple-ship",
-    about = "Minimal Apple account, cert, profile, build, deploy, and CI shipping CLI for macOS & iOS",
+    about = "Minimal Apple account, cert, profile, build, and CI shipping CLI for NSH macOS & iOS apps",
     version
 )]
 struct Cli {
@@ -249,21 +208,6 @@ enum Commands {
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Build, sign, install, and launch directly on a connected physical device (iOS or macOS)
-    Deploy {
-        /// Target platform (ios or macos; comma-separated for multiple, e.g. macos,ios)
-        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::Ios])]
-        platform: Vec<Platform>,
-        /// Target iOS device name, UDID, or CoreDevice identifier (auto-selected if omitted)
-        #[arg(long)]
-        device: Option<String>,
-        /// Skip auto-detect and build for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
-        /// Install onto the device without launching the app
-        #[arg(long)]
-        no_launch: bool,
-    },
     /// Build, sign, package, and optionally upload/notarize or install locally using the vault
     Ship {
         /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
@@ -272,9 +216,6 @@ enum Commands {
         /// Signing channel (developer-id, app-store, adhoc, development)
         #[arg(long, value_enum)]
         channel: Channel,
-        /// Skip auto-detect and build for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
         /// Upload App Store builds (.pkg / .ipa) to App Store Connect / TestFlight
         #[arg(long)]
         upload: bool,
@@ -302,9 +243,6 @@ enum Commands {
         /// Signing channel (developer-id, app-store, adhoc)
         #[arg(long, value_enum)]
         channel: Channel,
-        /// Legacy mode: upload a local PKCS#12 file or folder instead of using the Git vault
-        #[arg(long)]
-        cert: Option<PathBuf>,
         /// Custom SSH private key file for CI read-only access to the private vault
         #[arg(long)]
         vault_key: Option<PathBuf>,
@@ -314,30 +252,12 @@ enum Commands {
         /// Clean up legacy repo-level APPLE_* secrets, stale workflow files, and reset workflow channels
         #[arg(long)]
         clean: bool,
-        /// Skip auto-detect and configure workflow for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
-        /// Legacy mode: read the PKCS#12 password from stdin instead of prompting
-        #[arg(long)]
-        password_stdin: bool,
-        /// Legacy mode: Apple ID email for notarytool (Developer ID)
-        #[arg(long)]
-        apple_id: Option<String>,
-        /// Legacy mode: App Store Connect API key .p8
-        #[arg(long)]
-        api_key: Option<PathBuf>,
-        /// Legacy mode: App Store Connect issuer UUID (with --api-key)
-        #[arg(long)]
-        api_issuer: Option<String>,
     },
     /// Regenerate shipping workflow without re-uploading secrets
     Refresh {
         /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
         platform: Vec<Platform>,
-        /// Skip auto-detect and configure workflow for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
         /// Ensure this signing channel is included in the workflow
         #[arg(long, value_enum)]
         channel: Option<Channel>,
@@ -346,9 +266,6 @@ enum Commands {
     Release {
         /// vX.Y.Z, or major / minor / patch
         spec: String,
-        /// Skip auto-detect and release for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
     },
     /// Build, sign, notarize, or upload to App Store Connect. Only runs on GitHub Actions.
     Ci {
@@ -357,19 +274,12 @@ enum Commands {
         platform: Vec<Platform>,
         #[arg(long, value_enum)]
         channel: Channel,
-        /// Skip auto-detect and build for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
         /// Skip uploading App Store artifacts to App Store Connect
         #[arg(long)]
         no_upload: bool,
     },
     /// Build without signing to warm the default-branch Rust CI cache
-    WarmCache {
-        /// Skip auto-detect and build for this kind
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
-    },
+    WarmCache,
     /// Print the NSH CLI release tag (e.g. v0.8.0) matching this repo, if detected
     NshVersion,
     /// Generate shell completion script (defaults to zsh)
@@ -439,9 +349,6 @@ enum CertCommands {
         /// Explicitly allow creating a new Developer ID certificate (guarded by default)
         #[arg(long)]
         create: bool,
-        /// Also install synced certificates into the local macOS login keychain (opt-in)
-        #[arg(long)]
-        install: bool,
     },
     /// Revoke a certificate in App Store Connect by its ASC ID (also removes it from the vault)
     Revoke {
@@ -486,12 +393,6 @@ enum ProfileCommands {
         /// App display name used if registering a new Bundle ID
         #[arg(long)]
         name: Option<String>,
-        /// Skip auto-detect when resolving repo metadata
-        #[arg(long, value_enum)]
-        kind: Option<Kind>,
-        /// Also copy the profile into Xcode's Provisioning Profiles directories
-        #[arg(long)]
-        install: bool,
         /// Explicitly allow creating a new Developer ID certificate if needed
         #[arg(long)]
         create_cert: bool,
@@ -570,14 +471,6 @@ mod tests {
             _ => panic!("expected Ship command"),
         }
 
-        let cli = Cli::try_parse_from(["apple-ship", "deploy", "--platform=ios,macos"]).unwrap();
-        match cli.command {
-            Commands::Deploy { platform, .. } => {
-                assert_eq!(platform, vec![Platform::Ios, Platform::MacOs]);
-            }
-            _ => panic!("expected Deploy command"),
-        }
-
         let cli = Cli::try_parse_from([
             "apple-ship",
             "setup",
@@ -654,12 +547,6 @@ mod tests {
         match ship_default.command {
             Commands::Ship { platform, .. } => assert_eq!(platform, vec![Platform::MacOs]),
             _ => panic!("expected Ship command"),
-        }
-
-        let deploy_default = Cli::try_parse_from(["apple-ship", "deploy"]).unwrap();
-        match deploy_default.command {
-            Commands::Deploy { platform, .. } => assert_eq!(platform, vec![Platform::Ios]),
-            _ => panic!("expected Deploy command"),
         }
 
         let repeated = Cli::try_parse_from([

@@ -9,7 +9,6 @@ use base64::Engine;
 use crate::account;
 use crate::asc::{AscCertificate, AscClient};
 use crate::cert::{self, CertRole};
-use crate::macos;
 use crate::vault::{self, Vault, VaultCert, VaultCertMeta};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -47,7 +46,6 @@ pub struct SyncOptions {
     pub account: Option<String>,
     pub cert_type: CertTypeArg,
     pub create: bool,
-    pub install: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -213,16 +211,6 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
                     "cert      {:<26} serial={}  asc={}  ok",
                     synced.vault_cert.meta.role, synced.vault_cert.meta.serial, synced.asc_id
                 );
-                if opts.install {
-                    macos::install_p12_to_login_keychain(
-                        &synced.vault_cert.p12_path,
-                        &synced.vault_cert.meta.password,
-                    )?;
-                    println!(
-                        "installed {} into login keychain",
-                        synced.vault_cert.meta.common_name
-                    );
-                }
             }
             Err(err)
                 if opts.cert_type == CertTypeArg::All

@@ -79,7 +79,7 @@ pub fn sign_embedded_assets(
     app_entitlements: Option<&Path>,
     hardened: bool,
     is_app_store: bool,
-    keychain: Option<&Path>,
+    keychain: &Path,
 ) -> Result<()> {
     if embedded.is_empty() {
         return Ok(());

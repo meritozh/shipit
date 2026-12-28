@@ -4,9 +4,10 @@ on:
   workflow_call:
     inputs:
       kind:
-        description: App kind (gpui, nsh, or native)
-        required: true
+        description: Deprecated (only nsh is supported)
+        required: false
         type: string
+        default: nsh
       platform:
         description: Target platform (macos or ios)
         required: false
@@ -43,13 +44,18 @@ jobs:
       github.event_name == 'push' &&
       !startsWith(github.ref, 'refs/tags/') &&
       !startsWith(github.event.head_commit.message, 'Release v') &&
-      inputs.platform == 'macos' &&
-      (inputs.kind == 'gpui' || inputs.kind == 'nsh')
+      inputs.platform == 'macos'
     runs-on: macos-latest
     concurrency:
       group: apple-ship-cache-${{ github.workflow }}-${{ github.ref }}
       cancel-in-progress: true
     steps:
+      - name: Validate app kind
+        if: inputs.kind != '' && inputs.kind != 'nsh'
+        run: |
+          echo "::error::Unsupported app kind '${{ inputs.kind }}': apple-ship only supports NSH apps."
+          exit 1
+
       - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
@@ -57,10 +63,9 @@ jobs:
       - id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "macos-ship-${{ inputs.kind }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}"
+          shared-key: "macos-ship-nsh${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}"
 
       - id: nsh-cache
-        if: inputs.kind == 'nsh'
         uses: actions/cache@v6
         with:
           path: |
@@ -72,17 +77,13 @@ jobs:
             nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
             nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
-      - name: Metal toolchain
-        if: steps.rust-cache.outputs.cache-hit != 'true' && inputs.kind == 'gpui'
-        run: xcodebuild -downloadComponent MetalToolchain
-
       - name: Install apple-ship
-        if: steps.rust-cache.outputs.cache-hit != 'true' || (inputs.kind == 'nsh' && steps.nsh-cache.outputs.cache-hit != 'true')
+        if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
         run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
 
       - name: Resolve NSH version
         id: nsh-ver
-        if: inputs.kind == 'nsh' && (steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true')
+        if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
         env:
           INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
           APPLE_SHIP_DIR: ${{ inputs.dir }}
@@ -97,17 +98,17 @@ jobs:
           echo "version=$NSH_VER" >> "$GITHUB_OUTPUT"
 
       - name: Setup NSH
-        if: inputs.kind == 'nsh' && (steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true')
+        if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ steps.nsh-ver.outputs.version }}
 
       - name: Warm Rust build cache
-        if: steps.rust-cache.outputs.cache-hit != 'true' || (inputs.kind == 'nsh' && steps.nsh-cache.outputs.cache-hit != 'true')
+        if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
         env:
           APPLE_SHIP_DIR: ${{ inputs.dir }}
           GH_TOKEN: ${{ github.token }}
-        run: apple-ship warm-cache --kind "${{ inputs.kind }}"
+        run: apple-ship warm-cache
 
   ship:
     name: Ship ${{ inputs.platform }}
@@ -119,19 +120,23 @@ jobs:
       CHANNEL: ${{ inputs.channel }}
       APPLE_SHIP_DIR: ${{ inputs.dir }}
     steps:
+      - name: Validate app kind
+        if: inputs.kind != '' && inputs.kind != 'nsh'
+        run: |
+          echo "::error::Unsupported app kind '${{ inputs.kind }}': apple-ship only supports NSH apps."
+          exit 1
+
       - uses: actions/checkout@v7
 
-      - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
 
-      - if: inputs.kind == 'gpui' || inputs.kind == 'nsh'
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: "${{ inputs.platform }}-ship-${{ inputs.kind }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}"
+          shared-key: "${{ inputs.platform }}-ship-nsh${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}"
           save-if: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
       - name: Restore NSH build cache (tag)
-        if: inputs.kind == 'nsh' && startsWith(github.ref, 'refs/tags/')
+        if: startsWith(github.ref, 'refs/tags/')
         uses: actions/cache/restore@v6
         with:
           path: |
@@ -144,7 +149,7 @@ jobs:
             nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
       - name: Cache NSH build (branch)
-        if: inputs.kind == 'nsh' && !startsWith(github.ref, 'refs/tags/')
+        if: "!startsWith(github.ref, 'refs/tags/')"
         uses: actions/cache@v6
         with:
           path: |
@@ -156,21 +161,11 @@ jobs:
             nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
             nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
-      - name: Metal toolchain
-        if: inputs.kind == 'gpui'
-        run: xcodebuild -downloadComponent MetalToolchain
-
-      - if: inputs.kind == 'native'
-        uses: maxim-lobanov/setup-xcode@v1
-        with:
-          xcode-version: "latest-stable"
-
       - name: Install apple-ship
         run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
 
       - name: Resolve NSH version
         id: nsh-ver
-        if: inputs.kind == 'nsh'
         env:
           INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
         run: |
@@ -184,7 +179,6 @@ jobs:
           echo "version=$NSH_VER" >> "$GITHUB_OUTPUT"
 
       - name: Setup NSH
-        if: inputs.kind == 'nsh'
         uses: native-shell/setup-nsh@v1
         with:
           version: ${{ steps.nsh-ver.outputs.version }}
@@ -197,7 +191,7 @@ jobs:
           APPLE_VAULT_KEY: ${{ secrets.APPLE_VAULT_KEY }}
           NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
           GH_TOKEN: ${{ github.token }}
-        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL" --kind "${{ inputs.kind }}"
+        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

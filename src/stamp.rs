@@ -5,7 +5,6 @@ use std::process::Command;
 use anyhow::{bail, Context, Result};
 
 use crate::config::Config;
-use crate::policy::Kind;
 
 pub struct StampedBackup {
     files: Vec<(PathBuf, Vec<u8>)>,
@@ -34,11 +33,7 @@ impl StampedBackup {
 }
 
 pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
-    let mut changed = match config.kind {
-        Kind::Gpui => stamp_gpui(root, config)?,
-        Kind::Nsh => stamp_nsh(root, config)?,
-        Kind::Native => stamp_native(root, config)?,
-    };
+    let mut changed = stamp_nsh(root, config)?;
     let manifest = crate::manifest::ProjectManifest::load(root)?;
     for ext in &manifest.extensions {
         for rel in &ext.info_plists {
@@ -54,9 +49,8 @@ pub fn stamp(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
     Ok(changed)
 }
 
-/// Stamp only the build number (`nsh.json` `build`, `Info.plist` `CFBundleVersion`,
-/// `project.yml` `CURRENT_PROJECT_VERSION`, and extension `info_plists`) without
-/// changing the marketing version or touching `Cargo.toml` / `Cargo.lock`.
+/// Stamp only the build number (`nsh.json` `build` and extension `info_plists`)
+/// without changing the marketing version or touching `Cargo.toml` / `Cargo.lock`.
 ///
 /// Returns the list of updated paths along with a byte-level backup that can be
 /// restored if a subsequent build step fails.
@@ -68,11 +62,7 @@ pub fn stamp_build_with_backup(
         bail!("build number must be greater than 0");
     }
     let mut backup = StampedBackup::new();
-    let mut changed = match config.kind {
-        Kind::Gpui => stamp_gpui_build(root, config, &mut backup)?,
-        Kind::Nsh => stamp_nsh_build(root, config, &mut backup)?,
-        Kind::Native => stamp_native_build(root, config, &mut backup)?,
-    };
+    let mut changed = stamp_nsh_build(root, config, &mut backup)?;
     let manifest = crate::manifest::ProjectManifest::load(root)?;
     for ext in &manifest.extensions {
         for rel in &ext.info_plists {
@@ -87,10 +77,7 @@ pub fn stamp_build_with_backup(
         }
     }
     if changed.is_empty() {
-        bail!(
-            "cannot persist bumped build number for {} project: no version/build file found",
-            config.kind
-        );
+        bail!("cannot persist bumped build number: no version/build file found");
     }
     Ok((changed, backup))
 }
@@ -100,8 +87,7 @@ fn stamp_nsh_build(
     config: &Config,
     backup: &mut StampedBackup,
 ) -> Result<Vec<PathBuf>> {
-    let nsh = config.nsh()?;
-    let Some(rel) = &nsh.nsh_json else {
+    let Some(rel) = &config.nsh_json else {
         bail!("NSH build number bumping requires nsh.json");
     };
     let path = root.join(rel);
@@ -113,54 +99,15 @@ fn stamp_nsh_build(
     Ok(vec![path])
 }
 
-fn stamp_gpui_build(
-    root: &Path,
-    config: &Config,
-    backup: &mut StampedBackup,
-) -> Result<Vec<PathBuf>> {
-    let gpui = config.gpui()?;
-    let mut changed = Vec::new();
-    if let Some(info_plist) = &gpui.info_plist {
-        let plist_path = root.join(info_plist);
-        if plist_path.is_file() {
-            backup.record(&plist_path)?;
-            write_plist_build(&plist_path, config.build)?;
-            changed.push(plist_path);
-        }
-    }
-    Ok(changed)
-}
-
-fn stamp_native_build(
-    root: &Path,
-    config: &Config,
-    backup: &mut StampedBackup,
-) -> Result<Vec<PathBuf>> {
-    let yml = root.join("project.yml");
-    if !yml.is_file() {
-        bail!("native build number bumping requires project.yml (XcodeGen)");
-    }
-    backup.record(&yml)?;
-    let text = fs::read_to_string(&yml)?;
-    let updated = set_yaml_scalar(
-        &text,
-        "CURRENT_PROJECT_VERSION",
-        &config.build.to_string(),
-    )?;
-    fs::write(&yml, updated)?;
-    Ok(vec![yml])
-}
-
 fn stamp_nsh(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
-    let nsh = config.nsh()?;
     let mut changed = Vec::new();
-    if let Some(rel) = &nsh.cargo_toml {
+    if let Some(rel) = &config.cargo_toml {
         let cargo = root.join(rel);
         if cargo.is_file() {
             stamp_cargo_toml(&cargo, &config.version, &mut changed)?;
         }
     }
-    if let Some(rel) = &nsh.nsh_json {
+    if let Some(rel) = &config.nsh_json {
         let path = root.join(rel);
         if path.is_file() {
             set_nsh_json_version(&path, &config.version, config.build)?;
@@ -299,21 +246,6 @@ fn replace_top_level_json_u64(text: &str, key: &str, new_val: u64) -> Option<Str
         }
     }
     None
-}
-
-fn stamp_gpui(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
-    let gpui = config.gpui()?;
-    let mut changed = Vec::new();
-    let cargo = root.join(&gpui.cargo_toml);
-    stamp_cargo_toml(&cargo, &config.version, &mut changed)?;
-    if let Some(info_plist) = &gpui.info_plist {
-        let plist_path = root.join(info_plist);
-        if plist_path.is_file() {
-            write_plist_versions(&plist_path, &config.version, config.build)?;
-            changed.push(plist_path);
-        }
-    }
-    Ok(changed)
 }
 
 fn stamp_cargo_toml(cargo: &Path, version: &str, changed: &mut Vec<PathBuf>) -> Result<()> {
@@ -461,22 +393,6 @@ fn sync_cargo_lock(cargo_toml: &Path) -> Result<Option<PathBuf>> {
     Ok((after != before).then_some(lock_path))
 }
 
-fn stamp_native(root: &Path, config: &Config) -> Result<Vec<PathBuf>> {
-    let yml = root.join("project.yml");
-    if !yml.is_file() {
-        bail!("native version stamping requires project.yml (XcodeGen)");
-    }
-    let text = fs::read_to_string(&yml)?;
-    let mut updated = set_yaml_scalar(&text, "MARKETING_VERSION", &config.version)?;
-    updated = set_yaml_scalar(
-        &updated,
-        "CURRENT_PROJECT_VERSION",
-        &config.build.to_string(),
-    )?;
-    fs::write(&yml, updated)?;
-    Ok(vec![yml])
-}
-
 pub fn write_plist_versions(path: &Path, version: &str, build: u64) -> Result<()> {
     let mut value =
         plist::Value::from_file(path).with_context(|| format!("read {}", path.display()))?;
@@ -546,41 +462,25 @@ fn replace_in_section(text: &str, header: &str, key: &str, value: &str) -> Optio
     Some(out)
 }
 
-fn set_yaml_scalar(text: &str, key: &str, value: &str) -> Result<String> {
-    let needle = format!("{key}:");
-    let mut found = false;
-    let mut lines = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim_start();
-        if let Some(rest) = trimmed.strip_prefix(&needle) {
-            let indent_len = line.len() - trimmed.len();
-            let indent = &line[..indent_len];
-            let quote = if rest.trim().starts_with('"') {
-                "\""
-            } else {
-                ""
-            };
-            lines.push(format!("{indent}{key}: {quote}{value}{quote}"));
-            found = true;
-        } else {
-            lines.push(line.to_string());
-        }
-    }
-    if !found {
-        bail!("project.yml has no {key}");
-    }
-    let mut out = lines.join("\n");
-    if text.ends_with('\n') {
-        out.push('\n');
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{GpuiConfig, NshConfig};
     use tempfile::tempdir;
+
+    fn nsh_cfg(version: &str, build: u64, nsh_json: Option<&str>, cargo_toml: Option<&str>) -> Config {
+        Config {
+            team_id: String::new(),
+            bundle_id: "com.example.nsh".into(),
+            product_name: "MyNsh".into(),
+            version: version.into(),
+            build,
+            nsh_json: nsh_json.map(str::to_string),
+            cargo_toml: cargo_toml.map(str::to_string),
+            entitlements: None,
+            has_updater: false,
+            updater_github: None,
+        }
+    }
 
     #[test]
     fn cargo_workspace_package_version() {
@@ -589,15 +489,6 @@ mod tests {
         assert!(out.contains("version = \"1.0.2\""));
         assert!(out.contains("rkyv = { version = \"0.8\" }"));
         assert!(out.contains("edition = \"2021\""));
-    }
-
-    #[test]
-    fn yaml_marketing_version() {
-        let text = "settings:\n  base:\n    MARKETING_VERSION: \"1.1.2\"\n    CURRENT_PROJECT_VERSION: \"4\"\n";
-        let out = set_yaml_scalar(text, "MARKETING_VERSION", "1.1.3").unwrap();
-        let out = set_yaml_scalar(&out, "CURRENT_PROJECT_VERSION", "5").unwrap();
-        assert!(out.contains("MARKETING_VERSION: \"1.1.3\""));
-        assert!(out.contains("CURRENT_PROJECT_VERSION: \"5\""));
     }
 
     fn generate_lockfile(dir: &Path) {
@@ -628,39 +519,6 @@ mod tests {
     }
 
     #[test]
-    fn stamp_gpui_works_without_info_plist() {
-        let dir = tempdir().unwrap();
-        fs::write(
-            dir.path().join("Cargo.toml"),
-            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
-        )
-        .unwrap();
-        let cfg = Config {
-            kind: Kind::Gpui,
-            team_id: String::new(),
-            bundle_id: "com.demo.app".into(),
-            product_name: "demo".into(),
-            version: "0.2.0".into(),
-            build: 1,
-            gpui: Some(GpuiConfig {
-                bin: "demo".into(),
-                package: None,
-                cargo_toml: "Cargo.toml".into(),
-                info_plist: None,
-                icon: None,
-                entitlements: None,
-            }),
-            nsh: None,
-            native: None,
-        };
-        let changed = stamp(dir.path(), &cfg).unwrap();
-        assert_eq!(changed, vec![dir.path().join("Cargo.toml")]);
-        assert!(!dir.path().join("Cargo.lock").exists());
-        let updated = fs::read_to_string(dir.path().join("Cargo.toml")).unwrap();
-        assert!(updated.contains("version = \"0.2.0\""));
-    }
-
-    #[test]
     fn stamp_nsh_updates_cargo_toml_and_nsh_json() {
         let dir = tempdir().unwrap();
         fs::write(
@@ -673,23 +531,7 @@ mod tests {
             "{\"name\":\"MyNsh\",\"id\":\"com.example.nsh\",\"version\":\"0.1.0\",\"build\":1}\n",
         )
         .unwrap();
-        let cfg = Config {
-            kind: Kind::Nsh,
-            team_id: String::new(),
-            bundle_id: "com.example.nsh".into(),
-            product_name: "MyNsh".into(),
-            version: "0.2.0".into(),
-            build: 2,
-            gpui: None,
-            nsh: Some(NshConfig {
-                nsh_json: Some("nsh.json".into()),
-                cargo_toml: Some("Cargo.toml".into()),
-                entitlements: None,
-                has_updater: false,
-                updater_github: None,
-            }),
-            native: None,
-        };
+        let cfg = nsh_cfg("0.2.0", 2, Some("nsh.json"), Some("Cargo.toml"));
         let changed = stamp(dir.path(), &cfg).unwrap();
         assert_eq!(changed.len(), 2);
         assert!(!dir.path().join("Cargo.lock").exists());
@@ -703,7 +545,7 @@ mod tests {
     }
 
     #[test]
-    fn stamp_gpui_updates_cargo_lock() {
+    fn stamp_nsh_updates_cargo_lock() {
         let dir = tempdir().unwrap();
         let root = dir.path().canonicalize().unwrap();
         fs::create_dir_all(root.join("src")).unwrap();
@@ -719,24 +561,7 @@ mod tests {
             "0.1.0"
         );
 
-        let cfg = Config {
-            kind: Kind::Gpui,
-            team_id: String::new(),
-            bundle_id: "com.demo.app".into(),
-            product_name: "demo".into(),
-            version: "0.2.0".into(),
-            build: 1,
-            gpui: Some(GpuiConfig {
-                bin: "demo".into(),
-                package: None,
-                cargo_toml: "Cargo.toml".into(),
-                info_plist: None,
-                icon: None,
-                entitlements: None,
-            }),
-            nsh: None,
-            native: None,
-        };
+        let cfg = nsh_cfg("0.2.0", 1, None, Some("Cargo.toml"));
         let changed = stamp(&root, &cfg).unwrap();
         assert!(changed.contains(&root.join("Cargo.toml")));
         assert!(changed.contains(&root.join("Cargo.lock")));
@@ -775,24 +600,7 @@ mod tests {
         .unwrap();
         generate_lockfile(&root);
 
-        let cfg = Config {
-            kind: Kind::Gpui,
-            team_id: String::new(),
-            bundle_id: "com.demo.app".into(),
-            product_name: "demo-app".into(),
-            version: "0.2.0".into(),
-            build: 1,
-            gpui: Some(GpuiConfig {
-                bin: "demo-app".into(),
-                package: Some("demo-app".into()),
-                cargo_toml: "Cargo.toml".into(),
-                info_plist: None,
-                icon: None,
-                entitlements: None,
-            }),
-            nsh: None,
-            native: None,
-        };
+        let cfg = nsh_cfg("0.2.0", 1, None, Some("Cargo.toml"));
         let changed = stamp(&root, &cfg).unwrap();
         assert!(changed.contains(&root.join("Cargo.toml")));
         assert!(changed.contains(&root.join("Cargo.lock")));
@@ -825,24 +633,7 @@ mod tests {
         fs::write(app_dir.join("src/main.rs"), "fn main() {}\n").unwrap();
         generate_lockfile(&root);
 
-        let cfg = Config {
-            kind: Kind::Gpui,
-            team_id: String::new(),
-            bundle_id: "com.demo.app".into(),
-            product_name: "demo-app".into(),
-            version: "0.2.0".into(),
-            build: 1,
-            gpui: Some(GpuiConfig {
-                bin: "demo-app".into(),
-                package: None,
-                cargo_toml: "Cargo.toml".into(),
-                info_plist: None,
-                icon: None,
-                entitlements: None,
-            }),
-            nsh: None,
-            native: None,
-        };
+        let cfg = nsh_cfg("0.2.0", 1, None, Some("Cargo.toml"));
         let changed = stamp(&app_dir, &cfg).unwrap();
         assert!(changed.contains(&app_dir.join("Cargo.toml")));
         assert!(changed.contains(&root.join("Cargo.lock")));
@@ -872,23 +663,7 @@ mod tests {
         .unwrap();
         generate_lockfile(&rust_dir);
 
-        let cfg = Config {
-            kind: Kind::Nsh,
-            team_id: String::new(),
-            bundle_id: "com.example.nsh".into(),
-            product_name: "MyNsh".into(),
-            version: "0.2.0".into(),
-            build: 2,
-            gpui: None,
-            nsh: Some(NshConfig {
-                nsh_json: Some("nsh.json".into()),
-                cargo_toml: Some("rust/Cargo.toml".into()),
-                entitlements: None,
-                has_updater: false,
-                updater_github: None,
-            }),
-            native: None,
-        };
+        let cfg = nsh_cfg("0.2.0", 2, Some("nsh.json"), Some("rust/Cargo.toml"));
         let changed = stamp(&root, &cfg).unwrap();
         assert!(changed.contains(&rust_dir.join("Cargo.toml")));
         assert!(changed.contains(&rust_dir.join("Cargo.lock")));
@@ -925,21 +700,16 @@ mod tests {
         fs::write(root.join("ext/Info.plist"), orig_plist).unwrap();
 
         let cfg = Config {
-            kind: Kind::Nsh,
             team_id: String::new(),
             bundle_id: "io.augite.stranger".into(),
             product_name: "Stranger".into(),
             version: "1.0.0".into(),
             build: 2,
-            gpui: None,
-            nsh: Some(NshConfig {
-                nsh_json: Some("nsh.json".into()),
-                cargo_toml: Some("Cargo.toml".into()),
-                entitlements: None,
-                has_updater: false,
-                updater_github: None,
-            }),
-            native: None,
+            nsh_json: Some("nsh.json".into()),
+            cargo_toml: Some("Cargo.toml".into()),
+            entitlements: None,
+            has_updater: false,
+            updater_github: None,
         };
 
         let (changed, backup) = stamp_build_with_backup(root, &cfg).unwrap();
@@ -981,59 +751,12 @@ mod tests {
             "{\"name\":\"Demo\",\"id\":\"com.example.demo\",\"version\":\"1.0.0\"}\n",
         )
         .unwrap();
-        let cfg = Config {
-            kind: Kind::Nsh,
-            team_id: String::new(),
-            bundle_id: "com.example.demo".into(),
-            product_name: "Demo".into(),
-            version: "1.0.0".into(),
-            build: 1,
-            gpui: None,
-            nsh: Some(NshConfig {
-                nsh_json: Some("nsh.json".into()),
-                cargo_toml: None,
-                entitlements: None,
-                has_updater: false,
-                updater_github: None,
-            }),
-            native: None,
-        };
+        let cfg = nsh_cfg("1.0.0", 1, Some("nsh.json"), None);
         let (changed, _backup) = stamp_build_with_backup(root, &cfg).unwrap();
         assert_eq!(changed, vec![root.join("nsh.json")]);
         let parsed: serde_json::Value =
             serde_json::from_str(&fs::read_to_string(root.join("nsh.json")).unwrap()).unwrap();
         assert_eq!(parsed["build"], 1);
         assert_eq!(parsed["version"], "1.0.0");
-    }
-
-    #[test]
-    fn stamp_build_native_updates_only_project_version() {
-        let dir = tempdir().unwrap();
-        let root = dir.path();
-        let orig = "settings:\n  base:\n    MARKETING_VERSION: \"1.0.0\"\n    CURRENT_PROJECT_VERSION: \"3\"\n";
-        fs::write(root.join("project.yml"), orig).unwrap();
-        let cfg = Config {
-            kind: Kind::Native,
-            team_id: String::new(),
-            bundle_id: "com.example.native".into(),
-            product_name: "Demo".into(),
-            version: "1.0.0".into(),
-            build: 4,
-            gpui: None,
-            nsh: None,
-            native: Some(crate::config::NativeConfig {
-                project: None,
-                workspace: None,
-                scheme: "Demo".into(),
-            }),
-        };
-        let (changed, backup) = stamp_build_with_backup(root, &cfg).unwrap();
-        assert_eq!(changed, vec![root.join("project.yml")]);
-        let updated = fs::read_to_string(root.join("project.yml")).unwrap();
-        assert!(updated.contains("MARKETING_VERSION: \"1.0.0\""));
-        assert!(updated.contains("CURRENT_PROJECT_VERSION: \"4\""));
-
-        backup.restore().unwrap();
-        assert_eq!(fs::read_to_string(root.join("project.yml")).unwrap(), orig);
     }
 }

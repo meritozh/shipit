@@ -3,7 +3,7 @@
 </p>
 
 <p align="center">
-  Minimal CLI to sign, deploy, and ship macOS &amp; iOS apps (GPUI, NSH, native Xcode) — locally or via GitHub Actions.
+  Minimal CLI to sign, package, and ship macOS &amp; iOS NSH apps — locally or via GitHub Actions.
 </p>
 
 All signing assets (API key, certificates, provisioning profiles) live in your own **private Git Vault** and are loaded into a disposable temporary keychain, never touching macOS `login.keychain`.
@@ -31,13 +31,13 @@ apple-ship account add personal --vault git@github.com:you/apple-ship-vault.git
 
 > Have an existing `.p12` certificate (e.g. Developer ID)? Import it once with `apple-ship cert import <path/to/cert.p12>`.
 
-### 2. Develop, deploy & ship locally
+### 2. Develop & ship locally
 
-Run inside your app repo (certs, devices, and profiles are synced automatically):
+Run inside your NSH app repo (certs, devices, and profiles are synced automatically):
 
 ```bash
 apple-ship dev                                                    # run with hot reload
-apple-ship deploy                                                 # build, sign & run on connected iOS device (--platform macos,ios for both)
+apple-ship ship --platform ios --channel development --install    # build, sign & install on connected iOS device (--platform macos,ios for both)
 apple-ship ship --platform macos --channel developer-id           # build, sign & package locally (add --install to install to /Applications)
 apple-ship ship --platform macos,ios --channel app-store --upload # build, sign & upload both platforms to TestFlight / App Store
 ```

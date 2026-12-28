@@ -7,20 +7,15 @@ use anyhow::{bail, Context, Result};
 
 use crate::config;
 use crate::detect;
-use crate::policy::Kind;
 use crate::stamp;
 use crate::version::{self, SemVer};
 
-pub fn run(spec: &str, kind: Option<Kind>, explicit_dir: Option<&Path>) -> Result<()> {
+pub fn run(spec: &str, explicit_dir: Option<&Path>) -> Result<()> {
     let cwd = env::current_dir()?;
     let layout = config::resolve_layout(&cwd, explicit_dir)?;
     require_clean(&layout.repo_root)?;
 
-    let kind = match kind {
-        Some(k) => k,
-        None => detect::detect_kind(&layout.app_dir)?,
-    };
-    let mut cfg = detect::resolve_config(&layout.app_dir, kind, "")?;
+    let mut cfg = detect::resolve_config(&layout.app_dir, "")?;
     let next = apply_release_bump(&mut cfg, spec)?;
 
     let changed = stamp::stamp(&layout.app_dir, &cfg)?;
@@ -126,7 +121,7 @@ mod tests {
 
     use tempfile::tempdir;
 
-    use crate::config::{Config, GpuiConfig};
+    use crate::config::Config;
 
     fn init_git_repo(root: &Path) {
         git(root, &["init"]).unwrap();
@@ -157,24 +152,18 @@ mod tests {
         );
     }
 
-    fn gpui_cfg(version: &str) -> Config {
+    fn sample_cfg(version: &str) -> Config {
         Config {
-            kind: Kind::Gpui,
             team_id: String::new(),
             bundle_id: "com.demo.app".into(),
             product_name: "demo".into(),
             version: version.into(),
             build: 1,
-            gpui: Some(GpuiConfig {
-                bin: "demo".into(),
-                package: None,
-                cargo_toml: "Cargo.toml".into(),
-                info_plist: None,
-                icon: None,
-                entitlements: None,
-            }),
-            nsh: None,
-            native: None,
+            nsh_json: None,
+            cargo_toml: Some("Cargo.toml".into()),
+            entitlements: None,
+            has_updater: false,
+            updater_github: None,
         }
     }
 
@@ -205,7 +194,7 @@ mod tests {
         git(&root, &["add", "."]).unwrap();
         git(&root, &["commit", "-m", "init"]).unwrap();
 
-        let changed = stamp::stamp(&root, &gpui_cfg("0.2.0")).unwrap();
+        let changed = stamp::stamp(&root, &sample_cfg("0.2.0")).unwrap();
         stage_changed_files(&root, &changed).unwrap();
 
         assert_eq!(staged_files(&root), vec!["Cargo.lock", "Cargo.toml"]);
@@ -222,7 +211,7 @@ mod tests {
         git(&root, &["commit", "-m", "init"]).unwrap();
         generate_lockfile(&root);
 
-        let changed = stamp::stamp(&root, &gpui_cfg("0.2.0")).unwrap();
+        let changed = stamp::stamp(&root, &sample_cfg("0.2.0")).unwrap();
         stage_changed_files(&root, &changed).unwrap();
 
         let lock_text = fs::read_to_string(root.join("Cargo.lock")).unwrap();
@@ -242,7 +231,7 @@ mod tests {
         git(&root, &["add", "-f", "Cargo.lock"]).unwrap();
         git(&root, &["commit", "-m", "init"]).unwrap();
 
-        let changed = stamp::stamp(&root, &gpui_cfg("0.2.0")).unwrap();
+        let changed = stamp::stamp(&root, &sample_cfg("0.2.0")).unwrap();
         stage_changed_files(&root, &changed).unwrap();
 
         assert_eq!(staged_files(&root), vec!["Cargo.lock", "Cargo.toml"]);
@@ -250,7 +239,7 @@ mod tests {
 
     #[test]
     fn apply_release_bump_resets_build_number_to_one() {
-        let mut cfg = gpui_cfg("1.0.0");
+        let mut cfg = sample_cfg("1.0.0");
         cfg.build = 7;
 
         let next = apply_release_bump(&mut cfg, "patch").unwrap();

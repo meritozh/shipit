@@ -12,7 +12,7 @@ use crate::config;
 use crate::detect;
 use crate::macos::TempKeychain;
 use crate::manifest::ProjectManifest;
-use crate::policy::{Kind, Platform};
+use crate::policy::Platform;
 use crate::vault;
 
 pub struct DevOptions {
@@ -27,10 +27,7 @@ pub fn run(opts: DevOptions) -> Result<()> {
     let cwd = env::current_dir()?;
     let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
     let root = layout.app_dir;
-    let kind = detect::detect_kind(&root)?;
-    if kind != Kind::Nsh {
-        bail!("`apple-ship dev` currently supports NSH apps (detected kind={kind})");
-    }
+    detect::ensure_nsh(&root)?;
 
     let project_manifest = ProjectManifest::load(&root)?;
     if !opts.no_hooks {

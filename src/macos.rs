@@ -5,9 +5,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context, Result};
-use base64::Engine;
-
-use crate::policy::Channel;
 
 pub fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|s| !s.trim().is_empty())
@@ -20,154 +17,21 @@ pub fn require_github_actions() -> Result<()> {
     Ok(())
 }
 
-pub fn import_certificate_p12(p12_b64: &str, password: &str) -> Result<PathBuf> {
-    let tmp = std::env::var("RUNNER_TEMP")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| std::env::temp_dir());
-    let p12_path = tmp.join("apple-ship-cert.p12");
-    let keychain = tmp.join("apple-ship.keychain-db");
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(p12_b64.trim().as_bytes())
-        .or_else(|_| {
-            let stripped: String = p12_b64.chars().filter(|c| !c.is_whitespace()).collect();
-            base64::engine::general_purpose::STANDARD.decode(stripped.as_bytes())
-        })
-        .context("APPLE_CERTIFICATE is not valid base64")?;
-    fs::write(&p12_path, bytes)?;
-
-    let keychain_password =
-        env_nonempty("KEYCHAIN_PASSWORD").unwrap_or_else(|| format!("ks-{}", std::process::id()));
-    if keychain.exists() {
-        let _ = run_allow_fail(
-            "security",
-            &["delete-keychain", &keychain.to_string_lossy()],
-        );
-    }
-    run(
-        "security",
-        &[
-            "create-keychain",
-            "-p",
-            &keychain_password,
-            &keychain.to_string_lossy(),
-        ],
-    )?;
-    run(
-        "security",
-        &[
-            "set-keychain-settings",
-            "-lut",
-            "21600",
-            &keychain.to_string_lossy(),
-        ],
-    )?;
-    run(
-        "security",
-        &[
-            "unlock-keychain",
-            "-p",
-            &keychain_password,
-            &keychain.to_string_lossy(),
-        ],
-    )?;
-    run(
-        "security",
-        &[
-            "import",
-            &p12_path.to_string_lossy(),
-            "-k",
-            &keychain.to_string_lossy(),
-            "-P",
-            password,
-            "-A",
-            "-T",
-            "/usr/bin/codesign",
-            "-f",
-            "pkcs12",
-        ],
-    )?;
-    run(
-        "security",
-        &[
-            "set-key-partition-list",
-            "-S",
-            "apple-tool:,apple:,codesign:",
-            "-s",
-            "-k",
-            &keychain_password,
-            &keychain.to_string_lossy(),
-        ],
-    )?;
-    run(
-        "security",
-        &[
-            "list-keychain",
-            "-d",
-            "user",
-            "-s",
-            &keychain.to_string_lossy(),
-        ],
-    )?;
-    let _ = fs::remove_file(&p12_path);
-    Ok(keychain)
-}
-
-pub fn find_identity(channel: Channel, team_id: &str) -> Result<String> {
-    if let Some(explicit) = env_nonempty("APPLE_SIGNING_IDENTITY") {
-        return Ok(explicit);
-    }
-    let needle = match channel {
-        Channel::DeveloperId => "Developer ID Application:",
-        Channel::AppStore | Channel::Adhoc => "Apple Distribution:",
-        Channel::Development => "Apple Development:",
-    };
-    let output = Command::new("security")
-        .args(["find-identity", "-v", "-p", "codesigning"])
-        .output()
-        .context("security find-identity")?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    for line in text.lines() {
-        if !line.contains(needle) || !line.contains(team_id) {
-            continue;
-        }
-        if let Some(start) = line.find('"') {
-            if let Some(end) = line.rfind('"') {
-                if end > start {
-                    return Ok(line[start + 1..end].to_string());
-                }
-            }
-        }
-    }
-    bail!("no {needle} identity for team {team_id} in the keychain");
-}
-
-#[allow(dead_code)]
-pub fn codesign_path(
-    identity: &str,
-    path: &Path,
-    entitlements: Option<&Path>,
-    hardened: bool,
-) -> Result<()> {
-    codesign_path_with_keychain(identity, path, entitlements, hardened, None)
-}
-
 pub fn codesign_path_with_keychain(
     identity: &str,
     path: &Path,
     entitlements: Option<&Path>,
     hardened: bool,
-    keychain: Option<&Path>,
+    keychain: &Path,
 ) -> Result<()> {
     let mut args = vec![
         "--force".to_string(),
         "--sign".to_string(),
         identity.to_string(),
         "--timestamp".to_string(),
+        "--keychain".to_string(),
+        keychain.to_string_lossy().into_owned(),
     ];
-    if let Some(kc) = keychain {
-        args.push("--keychain".into());
-        args.push(kc.to_string_lossy().into_owned());
-    }
     if hardened {
         args.push("--options".into());
         args.push("runtime".into());
@@ -196,7 +60,7 @@ pub fn codesign_paths_with_keychain(
     paths: &[PathBuf],
     entitlements: Option<&Path>,
     hardened: bool,
-    keychain: Option<&Path>,
+    keychain: &Path,
 ) -> Result<()> {
     if paths.is_empty() {
         return Ok(());
@@ -207,11 +71,9 @@ pub fn codesign_paths_with_keychain(
             "--sign".to_string(),
             identity.to_string(),
             "--timestamp".to_string(),
+            "--keychain".to_string(),
+            keychain.to_string_lossy().into_owned(),
         ];
-        if let Some(kc) = keychain {
-            args.push("--keychain".into());
-            args.push(kc.to_string_lossy().into_owned());
-        }
         if hardened {
             args.push("--options".into());
             args.push("runtime".into());
@@ -236,42 +98,6 @@ pub fn codesign_paths_with_keychain(
     Ok(())
 }
 
-pub fn codesign_path_preserve_entitlements(
-    identity: &str,
-    path: &Path,
-    hardened: bool,
-    keychain: Option<&Path>,
-) -> Result<()> {
-    let mut args = vec![
-        "--force".to_string(),
-        "--sign".to_string(),
-        identity.to_string(),
-        "--timestamp".to_string(),
-        "--preserve-metadata=entitlements".to_string(),
-    ];
-    if let Some(kc) = keychain {
-        args.push("--keychain".into());
-        args.push(kc.to_string_lossy().into_owned());
-    }
-    if hardened {
-        args.push("--options".into());
-        args.push("runtime".into());
-    }
-    args.push(path.to_string_lossy().into_owned());
-    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run("codesign", &args_ref)?;
-    run(
-        "codesign",
-        &[
-            "--verify",
-            "--strict",
-            "--verbose=2",
-            &path.to_string_lossy(),
-        ],
-    )?;
-    Ok(())
-}
-
 pub fn codesign_verify_deep(path: &Path) -> Result<()> {
     run(
         "codesign",
@@ -288,53 +114,6 @@ pub fn codesign_verify_deep(path: &Path) -> Result<()> {
 
 pub fn create_dmg(app: &Path, dmg: &Path, volume_name: &str) -> Result<()> {
     crate::dmg::create_dmg(app, dmg, volume_name)
-}
-
-pub fn notarize(dmg: &Path, team_id: &str) -> Result<()> {
-    let mut args = vec![
-        "notarytool".to_string(),
-        "submit".to_string(),
-        dmg.to_string_lossy().into_owned(),
-        "--wait".to_string(),
-    ];
-    if let (Some(key_id), Some(issuer), Some(p8)) = (
-        env_nonempty("APPLE_API_KEY"),
-        env_nonempty("APPLE_API_ISSUER"),
-        env_nonempty("APPLE_API_KEY_P8"),
-    ) {
-        let tmp = std::env::var("RUNNER_TEMP")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir());
-        let key_path = tmp.join("AuthKey.p8");
-        fs::write(&key_path, p8)?;
-        args.extend([
-            "--key".into(),
-            key_path.to_string_lossy().into_owned(),
-            "--key-id".into(),
-            key_id,
-            "--issuer".into(),
-            issuer,
-        ]);
-    } else if let (Some(apple_id), Some(password)) = (
-        env_nonempty("APPLE_ID"),
-        env_nonempty("APPLE_APP_SPECIFIC_PASSWORD").or_else(|| env_nonempty("APPLE_PASSWORD")),
-    ) {
-        args.extend([
-            "--apple-id".into(),
-            apple_id,
-            "--password".into(),
-            password,
-            "--team-id".into(),
-            team_id.to_string(),
-        ]);
-    } else {
-        bail!(
-            "notarization credentials missing. Set APPLE_ID + APPLE_APP_SPECIFIC_PASSWORD, or APPLE_API_KEY + APPLE_API_ISSUER + APPLE_API_KEY_P8."
-        );
-    }
-    let args_ref: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
-    run("xcrun", &args_ref)?;
-    Ok(())
 }
 
 pub fn staple(path: &Path) -> Result<()> {
@@ -430,24 +209,6 @@ pub fn default_entitlements() -> &'static str {
 </dict>
 </plist>
 "#
-}
-
-pub fn app_store_entitlements_template(team_id: &str, bundle_id: &str) -> String {
-    format!(
-        r#"<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-    <key>com.apple.security.app-sandbox</key>
-    <true/>
-    <key>com.apple.application-identifier</key>
-    <string>{team_id}.{bundle_id}</string>
-    <key>com.apple.developer.team-identifier</key>
-    <string>{team_id}</string>
-</dict>
-</plist>
-"#
-    )
 }
 
 /// Disposable temporary keychain that never modifies `login.keychain-db`.
@@ -736,53 +497,6 @@ fn current_user_keychains() -> Vec<String> {
             (!trimmed.is_empty()).then(|| trimmed.to_string())
         })
         .collect()
-}
-
-pub fn install_p12_to_login_keychain(p12_path: &Path, p12_password: &str) -> Result<()> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    let login = PathBuf::from(&home).join("Library/Keychains/login.keychain-db");
-    let keychain_arg = if login.exists() {
-        login
-    } else {
-        PathBuf::from(&home).join("Library/Keychains/login.keychain")
-    };
-    run(
-        "security",
-        &[
-            "import",
-            &p12_path.to_string_lossy(),
-            "-k",
-            &keychain_arg.to_string_lossy(),
-            "-P",
-            p12_password,
-            "-T",
-            "/usr/bin/codesign",
-            "-T",
-            "/usr/bin/productsign",
-            "-T",
-            "/usr/bin/productbuild",
-            "-f",
-            "pkcs12",
-        ],
-    )?;
-    Ok(())
-}
-
-/// Install a provisioning profile where Xcode and xcodebuild expect it.
-pub fn install_profile_to_xcode(profile_src: &Path, uuid: &str, ext: &str) -> Result<Vec<PathBuf>> {
-    let home = std::env::var("HOME").context("HOME is not set")?;
-    let dirs = [
-        PathBuf::from(&home).join("Library/Developer/Xcode/UserData/Provisioning Profiles"),
-        PathBuf::from(&home).join("Library/MobileDevice/Provisioning Profiles"),
-    ];
-    let mut written = Vec::new();
-    for dir in dirs {
-        fs::create_dir_all(&dir)?;
-        let dest = dir.join(format!("{uuid}.{ext}"));
-        fs::copy(profile_src, &dest)?;
-        written.push(dest);
-    }
-    Ok(written)
 }
 
 pub fn notarize_with_asc_key(

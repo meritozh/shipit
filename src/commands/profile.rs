@@ -10,9 +10,8 @@ use crate::asc::{AscBundleId, AscClient, AscDevicePlatform, AscProfile, CreatePr
 use crate::commands::cert;
 use crate::config::{self, Config};
 use crate::detect;
-use crate::macos;
 use crate::manifest::{CapabilitiesConfig, ProjectManifest};
-use crate::policy::{self, Channel, Kind, Platform};
+use crate::policy::{self, Channel, Platform};
 use crate::profile::{self as profile_inspector, ProfileEntitlementGap};
 use crate::vault::{Vault, VaultProfile, VaultProfileMeta};
 
@@ -23,8 +22,6 @@ pub struct SyncOptions {
     pub channel: Channel,
     pub bundle_id: Option<String>,
     pub app_name: Option<String>,
-    pub kind: Option<Kind>,
-    pub install: bool,
     pub create_cert: bool,
     pub force: bool,
 }
@@ -163,11 +160,7 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
         None => {
             let cwd = env::current_dir()?;
             let layout = config::resolve_layout(&cwd, opts.dir.as_deref())?;
-            let kind = match opts.kind {
-                Some(k) => k,
-                None => detect::detect_kind(&layout.app_dir)?,
-            };
-            let mut cfg = detect::resolve_config(&layout.app_dir, kind, &manifest.team_id)?;
+            let mut cfg = detect::resolve_config(&layout.app_dir, &manifest.team_id)?;
             if let Some(override_name) = opts.app_name {
                 cfg.product_name = override_name;
             }
@@ -201,22 +194,11 @@ pub fn sync(opts: SyncOptions) -> Result<()> {
         }
     };
 
-    for (platform, profile) in &synced_profiles {
+    for (_, profile) in &synced_profiles {
         println!(
             "profile   {:<6} {:<12} {}  uuid={}  ok",
             profile.meta.platform, profile.meta.channel, profile.meta.bundle_id, profile.meta.uuid
         );
-
-        if opts.install {
-            let installed = macos::install_profile_to_xcode(
-                &profile.profile_path,
-                &profile.meta.uuid,
-                platform.profile_extension(),
-            )?;
-            for path in installed {
-                println!("installed {}", path.display());
-            }
-        }
     }
     Ok(())
 }
@@ -995,15 +977,16 @@ name = "PacketTunnel"
         .unwrap();
 
         let cfg = Config {
-            kind: Kind::Nsh,
             team_id: "TEAM123456".into(),
             bundle_id: "io.augite.stranger".into(),
             product_name: "Stranger".into(),
             version: "0.1.0".into(),
             build: 1,
-            gpui: None,
-            nsh: None,
-            native: None,
+            nsh_json: None,
+            cargo_toml: None,
+            entitlements: None,
+            has_updater: false,
+            updater_github: None,
         };
         let manifest = ProjectManifest::load(&app_dir).unwrap();
 

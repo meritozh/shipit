@@ -6,23 +6,21 @@ use anyhow::{bail, Result};
 
 use crate::config;
 use crate::detect;
-use crate::policy::{self, Channel, Kind, Platform};
+use crate::policy::{self, Channel, Platform};
 use crate::workflow;
 
 pub fn run(
     platforms: Vec<Platform>,
-    kind: Option<Kind>,
     channel: Option<Channel>,
     explicit_dir: Option<&Path>,
 ) -> Result<()> {
     let cwd = env::current_dir()?;
-    run_in_dir(&cwd, platforms, kind, channel, explicit_dir)
+    run_in_dir(&cwd, platforms, channel, explicit_dir)
 }
 
 fn run_in_dir(
     cwd: &Path,
     platforms: Vec<Platform>,
-    kind: Option<Kind>,
     channel: Option<Channel>,
     explicit_dir: Option<&Path>,
 ) -> Result<()> {
@@ -51,10 +49,7 @@ fn run_in_dir(
             }
         }
 
-        let kind = match kind {
-            Some(k) => k,
-            None => detect::detect_kind(&layout.app_dir)?,
-        };
+        detect::ensure_nsh(&layout.app_dir)?;
 
         let mut channels = workflow::read_channels(&path);
         if let Some(ch) = channel {
@@ -78,10 +73,10 @@ fn run_in_dir(
         fs::create_dir_all(path.parent().unwrap())?;
         fs::write(
             &path,
-            workflow::render_for_platform(platform, kind, &channels, layout.app_rel.as_deref()),
+            workflow::render_for_platform(platform, &channels, layout.app_rel.as_deref()),
         )?;
         println!(
-            "workflow  wrote {rel}  platform={platform}  kind={kind}  channels={}",
+            "workflow  wrote {rel}  platform={platform}  channels={}",
             channels
                 .iter()
                 .map(|c| c.as_str())
@@ -122,7 +117,6 @@ mod tests {
             vec![Platform::MacOs, Platform::Ios, Platform::MacOs],
             None,
             None,
-            None,
         )
         .unwrap();
 
@@ -154,7 +148,6 @@ mod tests {
         let err = run_in_dir(
             root,
             vec![Platform::MacOs, Platform::Ios],
-            None,
             Some(Channel::DeveloperId),
             None,
         )

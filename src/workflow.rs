@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::Path;
 
-use crate::policy::{Channel, Kind, Platform};
+use crate::policy::{Channel, Platform};
 
 pub const REUSABLE_WORKFLOW: &str = "meritozh/apple-ship/.github/workflows/reusable-ship.yml@main";
 
@@ -62,13 +62,12 @@ pub fn read_dir(path: &Path) -> Option<String> {
 }
 
 #[cfg(test)]
-pub fn render(kind: Kind, channels: &[Channel]) -> String {
-    render_for_platform(Platform::MacOs, kind, channels, None)
+pub fn render(channels: &[Channel]) -> String {
+    render_for_platform(Platform::MacOs, channels, None)
 }
 
 pub fn render_for_platform(
     platform: Platform,
-    kind: Kind,
     channels: &[Channel],
     dir: Option<&str>,
 ) -> String {
@@ -79,7 +78,7 @@ pub fn render_for_platform(
         .collect::<Vec<_>>()
         .join("\n");
     let mut push_parts = Vec::new();
-    if platform == Platform::MacOs && matches!(kind, Kind::Gpui | Kind::Nsh) {
+    if platform == Platform::MacOs {
         push_parts.push("    branches:\n      - main\n");
     }
     if platform == Platform::MacOs && channels.contains(&Channel::DeveloperId) {
@@ -123,7 +122,6 @@ jobs:
   ship:
     uses: {REUSABLE_WORKFLOW}
     with:
-      kind: {kind}
 {platform_line}{dir_line}      channel: ${{{{ inputs.channel || '{default}' }}}}
     secrets: inherit
 "#
@@ -136,10 +134,10 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
-    fn gpui_developer_id_workflow_uses_reusable() {
-        let yaml = render(Kind::Gpui, &[Channel::DeveloperId]);
+    fn developer_id_workflow_uses_reusable() {
+        let yaml = render(&[Channel::DeveloperId]);
         assert!(yaml.contains(REUSABLE_WORKFLOW));
-        assert!(yaml.contains("kind: gpui"));
+        assert!(!yaml.contains("kind:"));
         assert!(yaml.contains("channel: ${{ inputs.channel || 'developer-id' }}"));
         assert!(yaml.contains("secrets: inherit"));
         assert!(yaml.contains("workflow_dispatch"));
@@ -152,7 +150,7 @@ mod tests {
 
     #[test]
     fn app_store_only_has_no_tag_trigger() {
-        let yaml = render(Kind::Gpui, &[Channel::AppStore]);
+        let yaml = render(&[Channel::AppStore]);
         assert!(yaml.contains("- app-store"));
         assert!(!yaml.contains("- developer-id"));
         assert!(yaml.contains("channel: ${{ inputs.channel || 'app-store' }}"));
@@ -162,30 +160,15 @@ mod tests {
 
     #[test]
     fn both_channels_listed() {
-        let yaml = render(Kind::Gpui, &[Channel::DeveloperId, Channel::AppStore]);
+        let yaml = render(&[Channel::DeveloperId, Channel::AppStore]);
         assert!(yaml.contains("- developer-id"));
         assert!(yaml.contains("- app-store"));
         assert!(yaml.contains("default: developer-id"));
     }
 
     #[test]
-    fn nsh_passes_kind_nsh() {
-        let yaml = render(Kind::Nsh, &[Channel::DeveloperId]);
-        assert!(yaml.contains(REUSABLE_WORKFLOW));
-        assert!(yaml.contains("kind: nsh"));
-        assert!(yaml.contains("branches:\n      - main"));
-        assert!(yaml.contains("tags:\n      - \"v*\""));
-    }
-
-    #[test]
     fn subdir_workflow_passes_dir_and_roundtrips() {
-        let yaml = render_for_platform(
-            Platform::MacOs,
-            Kind::Nsh,
-            &[Channel::DeveloperId],
-            Some("browser"),
-        );
-        assert!(yaml.contains("kind: nsh"));
+        let yaml = render_for_platform(Platform::MacOs, &[Channel::DeveloperId], Some("browser"));
         assert!(yaml.contains("dir: browser"));
         let dir = tempdir().unwrap();
         let path = dir.path().join("macos-ship.yml");
@@ -195,31 +178,19 @@ mod tests {
 
     #[test]
     fn ios_workflow_passes_platform_ios() {
-        let yaml = render_for_platform(Platform::Ios, Kind::Nsh, &[Channel::AppStore], None);
+        let yaml = render_for_platform(Platform::Ios, &[Channel::AppStore], None);
         assert!(yaml.contains("name: iOS Ship"));
         assert!(yaml.contains("platform: ios"));
-        assert!(yaml.contains("kind: nsh"));
         assert!(yaml.contains("- app-store"));
         assert!(!yaml.contains("tags:"));
-    }
-
-    #[test]
-    fn native_passes_kind_native_without_branch_cache_trigger() {
-        let yaml = render(Kind::Native, &[Channel::DeveloperId]);
-        assert!(yaml.contains(REUSABLE_WORKFLOW));
-        assert!(yaml.contains("kind: native"));
         assert!(!yaml.contains("branches:"));
-        assert!(yaml.contains("tags:\n      - \"v*\""));
-
-        let app_store = render(Kind::Native, &[Channel::AppStore]);
-        assert!(!app_store.contains("push:"));
     }
 
     #[test]
     fn reads_existing_channels_from_rendered_workflow() {
         let dir = tempdir().unwrap();
         let path = dir.path().join("macos-ship.yml");
-        let yaml = render(Kind::Gpui, &[Channel::DeveloperId, Channel::AppStore]);
+        let yaml = render(&[Channel::DeveloperId, Channel::AppStore]);
         fs::write(&path, yaml).unwrap();
         assert_eq!(
             read_channels(&path),

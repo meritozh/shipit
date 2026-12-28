@@ -1,7 +1,6 @@
 pub mod account;
 pub mod cert;
 pub mod ci;
-pub mod deploy;
 pub mod dev;
 pub mod device;
 pub mod profile;
