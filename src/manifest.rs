@@ -56,10 +56,21 @@ pub struct AssetMapping {
     pub dest: Option<String>,
     #[serde(default)]
     pub entitlements: Option<String>,
+    #[serde(default)]
+    pub location: AssetLocation,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AssetLocation {
+    #[default]
+    Resources,
+    Helpers,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedAsset {
+    pub location: AssetLocation,
     pub src: PathBuf,
     pub dest: PathBuf,
     pub entitlements: Option<PathBuf>,
@@ -249,12 +260,15 @@ impl ProjectManifest {
         let mut seen_dests = HashSet::new();
 
         for entry in self.assets.paths.iter().chain(platform_entries.iter()) {
-            let (raw_src, raw_dest, raw_entitlements) = match entry {
-                AssetEntry::Path(s) => (s.as_str(), None, None),
+            let (raw_src, raw_dest, raw_entitlements, location) = match entry {
+                AssetEntry::Path(s) => (s.as_str(), None, None, AssetLocation::Resources),
                 AssetEntry::Detailed(m) => {
-                    (m.src.as_str(), m.dest.as_deref(), m.entitlements.as_deref())
+                    (m.src.as_str(), m.dest.as_deref(), m.entitlements.as_deref(), m.location)
                 }
             };
+            if location == AssetLocation::Helpers && platform != Platform::MacOs {
+                bail!("invalid {MANIFEST_FILE} [assets] entry: helpers require macos");
+            }
             let src_trimmed = raw_src.trim();
             if src_trimmed.is_empty() {
                 bail!("invalid {MANIFEST_FILE} [assets] entry: `src` must not be empty");
@@ -272,7 +286,7 @@ impl ProjectManifest {
                 None => src_trimmed,
             };
             let dest = normalize_asset_dest(dest_input, src_trimmed)?;
-            if !seen_dests.insert(dest.clone()) {
+            if !seen_dests.insert((location, dest.clone())) {
                 bail!(
                     "duplicate {MANIFEST_FILE} [assets] destination `{}` for platform {platform}",
                     dest.display()
@@ -291,6 +305,7 @@ impl ProjectManifest {
                 None => None,
             };
             resolved.push(ResolvedAsset {
+                location,
                 src: PathBuf::from(src_trimmed),
                 dest,
                 entitlements,
@@ -437,14 +452,14 @@ fn normalize_asset_dest(raw_dest: &str, src_label: &str) -> Result<PathBuf> {
             Component::Normal(seg) => cleaned.push(seg),
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 bail!(
-                    "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the bundle resources directory"
+                    "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the selected bundle directory"
                 );
             }
         }
     }
     if cleaned.as_os_str().is_empty() {
         bail!(
-            "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the bundle resources directory"
+            "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the selected bundle directory"
         );
     }
     Ok(cleaned)
@@ -897,21 +912,25 @@ ios = [
             mac,
             vec![
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("./shared/data.json"),
                     dest: PathBuf::from("shared/data.json"),
                     entitlements: None,
                 },
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("shared/tool"),
                     dest: PathBuf::from("bin/tool"),
                     entitlements: Some(PathBuf::from("packaging/tool.entitlements")),
                 },
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("engines/bin/tensamo-tensa-host"),
                     dest: PathBuf::from("engines/tensamo-tensa-host"),
                     entitlements: None,
                 },
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("engines/splash-bundle"),
                     dest: PathBuf::from("engines/splash"),
                     entitlements: None,
@@ -924,16 +943,19 @@ ios = [
             ios,
             vec![
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("./shared/data.json"),
                     dest: PathBuf::from("shared/data.json"),
                     entitlements: None,
                 },
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("shared/tool"),
                     dest: PathBuf::from("bin/tool"),
                     entitlements: Some(PathBuf::from("packaging/tool.entitlements")),
                 },
                 ResolvedAsset {
+                    location: AssetLocation::Resources,
                     src: PathBuf::from("models/tiny.bin"),
                     dest: PathBuf::from("models/tiny.bin"),
                     entitlements: None,
@@ -943,8 +965,43 @@ ios = [
     }
 
     #[test]
+    fn resolves_helper_and_resource_with_the_same_name() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            r#"[assets]
+paths = ["tool"]
+macos = [{ src = "bin/tool", dest = "./tool", location = "helpers" }]
+"#,
+        )
+        .unwrap();
+        let manifest = ProjectManifest::load(dir.path()).unwrap();
+        let mac = manifest.resolved_assets(Platform::MacOs).unwrap();
+        assert_eq!(mac[0].location, AssetLocation::Resources);
+        assert_eq!(mac[1].location, AssetLocation::Helpers);
+        assert_eq!(mac[1].dest, Path::new("tool"));
+        assert_eq!(manifest.resolved_assets(Platform::Ios).unwrap(), mac[..1]);
+    }
+
+    #[test]
     fn rejects_invalid_asset_entries() {
         let cases = [
+            (
+                "[assets]\nmacos = [{ src = 'foo', location = 'helpers', dest = 'bin/../../escape' }]",
+                "clean relative path",
+            ),
+            (
+                "[assets]\nmacos = [{ src = 'foo', location = 'helpers', dest = '/abs' }]",
+                "clean relative path",
+            ),
+            (
+                "[assets]\nios = [{ src = 'foo', location = 'helpers' }]",
+                "helpers require macos",
+            ),
+            (
+                "[assets]\nmacos = [{ src = 'a', location = 'helpers' }, { src = 'b', location = 'helpers', dest = './a' }]",
+                "duplicate",
+            ),
             (
                 "[assets]\nmacos = [\"\"]\n",
                 "must not be empty",

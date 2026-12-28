@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 
 use crate::macos;
-use crate::manifest::ResolvedAsset;
+use crate::manifest::{AssetLocation, ResolvedAsset};
 use crate::policy::Platform;
 
 pub struct EmbeddedAsset {
@@ -26,16 +26,6 @@ pub fn embed_bundle_assets(
     platform: Platform,
     assets: &[ResolvedAsset],
 ) -> Result<Vec<EmbeddedAsset>> {
-    if assets.is_empty() {
-        return Ok(Vec::new());
-    }
-    let base_dir = match platform {
-        Platform::MacOs => app.join("Contents/Resources"),
-        Platform::Ios => app.to_path_buf(),
-    };
-    fs::create_dir_all(&base_dir)
-        .with_context(|| format!("create bundle resources dir {}", base_dir.display()))?;
-
     let mut embedded = Vec::with_capacity(assets.len());
     for asset in assets {
         let src = if asset.src.is_absolute() {
@@ -49,12 +39,16 @@ pub fn embed_bundle_assets(
                 src.display()
             )
         })?;
-        let dest = base_dir.join(&asset.dest);
+        let base = match (platform, asset.location) {
+            (Platform::MacOs, AssetLocation::Resources) => "Contents/Resources",
+            (Platform::MacOs, AssetLocation::Helpers) => "Contents/Helpers",
+            (Platform::Ios, AssetLocation::Resources) => "",
+            (Platform::Ios, AssetLocation::Helpers) => bail!("helpers require macos"),
+        };
+        let dest_rel = Path::new(base).join(&asset.dest);
+        prepare_asset_parent(app, &dest_rel)?;
+        let dest = app.join(&dest_rel);
         remove_existing_path(&dest)?;
-        if let Some(parent) = dest.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("create parent dir {}", parent.display()))?;
-        }
         if src_meta.is_dir() {
             copy_dir_recursive(&src, &dest)?;
         } else if src_meta.is_file() {
@@ -68,10 +62,6 @@ pub fn embed_bundle_assets(
 
         clear_extended_attributes(&dest)?;
 
-        let dest_rel = match platform {
-            Platform::MacOs => Path::new("Contents/Resources").join(&asset.dest),
-            Platform::Ios => asset.dest.clone(),
-        };
         println!("asset     {} -> {}", asset.src.display(), dest_rel.display());
 
         let entitlements = asset
@@ -366,6 +356,19 @@ fn sort_deepest_first(paths: &mut [PathBuf]) {
     });
 }
 
+fn prepare_asset_parent(app: &Path, relative: &Path) -> Result<()> {
+    // An earlier directory asset may have installed a symlink in this path.
+    let mut parent = app.to_path_buf();
+    for part in relative.parent().context("missing asset parent")?.components() {
+        parent.push(part);
+        if parent.is_symlink() {
+            bail!("asset destination traverses a symlink: {}", parent.display());
+        }
+    }
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("create parent dir {}", parent.display()))
+}
+
 fn remove_existing_path(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(meta) => {
@@ -509,11 +512,13 @@ mod tests {
 
         let assets = vec![
             ResolvedAsset {
+                location: AssetLocation::Resources,
                 src: PathBuf::from("engines/bin/host"),
                 dest: PathBuf::from("engines/host"),
                 entitlements: None,
             },
             ResolvedAsset {
+                location: AssetLocation::Resources,
                 src: PathBuf::from("engines/splash"),
                 dest: PathBuf::from("engines/splash"),
                 entitlements: None,
@@ -536,6 +541,7 @@ mod tests {
         assert_eq!(fs::read_link(&dest_link).unwrap(), PathBuf::from("python3.13"));
 
         let missing = vec![ResolvedAsset {
+            location: AssetLocation::Resources,
             src: PathBuf::from("engines/does-not-exist"),
             dest: PathBuf::from("engines/missing"),
             entitlements: None,
@@ -545,6 +551,50 @@ mod tests {
             .expect("expected missing asset error")
             .to_string();
         assert!(err.contains("embedded asset source not found"));
+    }
+
+    #[test]
+    fn embeds_helper_as_a_signable_executable() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let app = root.join("Demo.app");
+        let src = root.join("tool");
+        fs::write(&src, thin_macho_64_le(2)).unwrap();
+        fs::set_permissions(&src, fs::Permissions::from_mode(0o755)).unwrap();
+        let asset = ResolvedAsset {
+            location: AssetLocation::Helpers,
+            src,
+            dest: "worker".into(),
+            entitlements: None,
+        };
+        let embedded = embed_bundle_assets(&app, root, Platform::MacOs, &[asset]).unwrap();
+        let dest = app.join("Contents/Helpers/worker");
+        assert_eq!(embedded.len(), 1);
+        assert_eq!(embedded[0].dest, dest);
+        assert!(embedded[0].entitlements.is_none());
+        assert_eq!(fs::metadata(&dest).unwrap().permissions().mode() & 0o777, 0o755);
+        let mut executables = Vec::new();
+        collect_signable_items(&embedded[0].dest, &mut vec![], &mut executables, &mut vec![]).unwrap();
+        assert_eq!(executables, [dest]);
+    }
+
+    #[test]
+    fn rejects_symlinked_helper_parent_before_overwriting() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path();
+        let app = root.join("Demo.app");
+        fs::create_dir_all(app.join("Contents")).unwrap();
+        std::os::unix::fs::symlink(root, app.join("Contents/Helpers")).unwrap();
+        fs::write(root.join("outside"), b"keep").unwrap();
+        fs::write(root.join("tool"), b"replace").unwrap();
+        let asset = ResolvedAsset {
+            location: AssetLocation::Helpers,
+            src: "tool".into(),
+            dest: "outside".into(),
+            entitlements: None,
+        };
+        assert!(embed_bundle_assets(&app, root, Platform::MacOs, &[asset]).is_err());
+        assert_eq!(fs::read(root.join("outside")).unwrap(), b"keep");
     }
 
     #[test]

@@ -50,3 +50,18 @@ apple-ship release patch                                    # bump version, tag 
 ```
 
 Run `apple-ship --help` for full commands (`account`, `cert`, `device`, `profile`, `refresh`, `completions`, etc.) and options.
+
+## Embed a macOS helper
+
+In `apple-ship.toml`, select `location = "helpers"` for a macOS asset to place it
+under `Contents/Helpers`. The default remains `Contents/Resources`. Destinations
+are relative to the selected directory and cannot contain `..`. Embedded Mach-O
+executables are signed before the enclosing app.
+
+```toml
+[hooks]
+pre_build_macos = ["cargo build --locked --release --bin worker"]
+
+[assets]
+macos = [{ src = "target/release/worker", dest = "worker", location = "helpers" }]
+```
