@@ -49,6 +49,7 @@ pub enum AssetEntry {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssetMapping {
     #[serde(alias = "from", alias = "path")]
     pub src: String,
@@ -981,6 +982,17 @@ macos = [{ src = "bin/tool", dest = "./tool", location = "helpers" }]
         assert_eq!(mac[1].location, AssetLocation::Helpers);
         assert_eq!(mac[1].dest, Path::new("tool"));
         assert_eq!(manifest.resolved_assets(Platform::Ios).unwrap(), mac[..1]);
+    }
+
+    #[test]
+    fn rejects_misspelled_asset_location_instead_of_defaulting_to_resources() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            "[assets]\nmacos = [{ src = 'tool', locaton = 'helpers' }]",
+        )
+        .unwrap();
+        assert!(ProjectManifest::load(dir.path()).is_err());
     }
 
     #[test]
