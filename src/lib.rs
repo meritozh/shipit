@@ -15,8 +15,10 @@ mod manifest;
 mod policy;
 mod profile;
 mod stamp;
+mod tools;
 mod vault;
 mod version;
 mod workflow;
+mod workspace;
 
 pub use cli::run;

@@ -269,7 +269,7 @@ pub fn ensure_cert_in_vault(
     ) && !allow_create_developer_id
     {
         bail!(
-            "no active {} certificate in vault. Developer ID certificates are limited and cannot be self-revoked: either import your existing .p12 with `apple-ship cert import <file.p12>`, or pass `--create` to explicitly issue a new one.",
+            "no active {} certificate in vault. Developer ID certificates are limited and cannot be self-revoked: either import your existing .p12 with `shipit cert import <file.p12>`, or pass `--create` to explicitly issue a new one.",
             role.as_str()
         );
     }
@@ -279,7 +279,7 @@ pub fn ensure_cert_in_vault(
         .to_asc_create_type()
         .with_context(|| format!("cannot issue certificate of role {}", role.as_str()))?;
     println!("asc       issuing new {} certificate...", role.as_str());
-    let (key_pem, csr_pem) = cert::generate_csr_and_key(&format!("apple-ship {}", role.as_str()))?;
+    let (key_pem, csr_pem) = cert::generate_csr_and_key(&format!("shipit {}", role.as_str()))?;
     let created = asc.create_certificate(asc_type, &csr_pem)?;
     let cert_b64 = created
         .certificate_content_b64

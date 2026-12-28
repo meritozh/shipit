@@ -35,7 +35,7 @@ pub fn embed_bundle_assets(
         };
         let src_meta = fs::metadata(&src).with_context(|| {
             format!(
-                "embedded asset source not found: {} (configured in apple-ship.toml [assets])",
+                "embedded asset source not found: {} (configured in shipit.toml [app.assets])",
                 src.display()
             )
         })?;
@@ -90,7 +90,7 @@ pub fn sign_embedded_assets(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_dir =
-        std::env::temp_dir().join(format!("apple-ship-asset-ent-{}-{nonce}", std::process::id()));
+        std::env::temp_dir().join(format!("shipit-asset-ent-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
 
     let res = (|| -> Result<()> {

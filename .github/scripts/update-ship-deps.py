@@ -19,7 +19,7 @@ MAJOR_RE = re.compile(r"^v?(\d+)(?:\.\d+)*$")
 def github_get(url: str, token: str | None) -> object | None:
     headers = {
         "Accept": "application/vnd.github+json",
-        "User-Agent": "apple-ship-workflow-updater",
+        "User-Agent": "shipit-workflow-updater",
     }
     if token:
         headers["Authorization"] = f"Bearer {token}"

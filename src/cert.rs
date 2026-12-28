@@ -353,7 +353,7 @@ fn der_to_pem(der: &[u8]) -> Result<String> {
 }
 
 pub fn generate_csr_and_key(common_name: &str) -> Result<(String, String)> {
-    let dir = std::env::temp_dir().join(format!("apple-ship-csr-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shipit-csr-{}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let key_path = dir.join("private.key");
     let csr_path = dir.join("request.csr");
@@ -457,7 +457,7 @@ fn build_p12_from_pem(key_pem: &str, cert_pem: &str, password: &str) -> Result<V
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dir = std::env::temp_dir().join(format!("apple-ship-p12-{}-{nonce}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("shipit-p12-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&dir)?;
     let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
     let key_path = dir.join("private.key");
@@ -477,7 +477,7 @@ fn build_p12_from_pem(key_pem: &str, cert_pem: &str, password: &str) -> Result<V
         "-out".to_string(),
         p12_path.to_string_lossy().into_owned(),
         "-passout".to_string(),
-        "env:APPLE_SHIP_P12_PASS".to_string(),
+        "env:SHIPIT_P12_PASS".to_string(),
     ];
     if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
         args.push("-legacy".to_string());
@@ -485,7 +485,7 @@ fn build_p12_from_pem(key_pem: &str, cert_pem: &str, password: &str) -> Result<V
 
     let output = Command::new("openssl")
         .args(&args)
-        .env("APPLE_SHIP_P12_PASS", password)
+        .env("SHIPIT_P12_PASS", password)
         .output()
         .context("failed to run openssl pkcs12 -export")?;
     let result = if output.status.success() {
@@ -507,14 +507,14 @@ fn openssl_pkcs12_all_certs(path: &Path, password: &str) -> Result<String> {
         path.to_string_lossy().into_owned(),
         "-nokeys".to_string(),
         "-passin".to_string(),
-        "env:APPLE_SHIP_P12_PASS".to_string(),
+        "env:SHIPIT_P12_PASS".to_string(),
     ];
     if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
         args.push("-legacy".to_string());
     }
     let output = Command::new("openssl")
         .args(&args)
-        .env("APPLE_SHIP_P12_PASS", password)
+        .env("SHIPIT_P12_PASS", password)
         .output()
         .context("failed to run openssl pkcs12 -nokeys")?;
     if !output.status.success() {
@@ -532,14 +532,14 @@ fn openssl_pkcs12_keys(path: &Path, password: &str) -> Result<String> {
         "-nocerts".to_string(),
         "-nodes".to_string(),
         "-passin".to_string(),
-        "env:APPLE_SHIP_P12_PASS".to_string(),
+        "env:SHIPIT_P12_PASS".to_string(),
     ];
     if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
         args.push("-legacy".to_string());
     }
     let output = Command::new("openssl")
         .args(&args)
-        .env("APPLE_SHIP_P12_PASS", password)
+        .env("SHIPIT_P12_PASS", password)
         .output()
         .context("failed to run openssl pkcs12 -nocerts")?;
     if !output.status.success() {
@@ -669,14 +669,14 @@ fn openssl_pkcs12_certs(path: &Path, password: &str) -> Result<String> {
         "-nokeys".to_string(),
         "-clcerts".to_string(),
         "-passin".to_string(),
-        "env:APPLE_SHIP_P12_PASS".to_string(),
+        "env:SHIPIT_P12_PASS".to_string(),
     ];
     if openssl_pkcs12_needs_legacy(&openssl_version_line()?) {
         args.push("-legacy".to_string());
     }
     let output = Command::new("openssl")
         .args(&args)
-        .env("APPLE_SHIP_P12_PASS", password)
+        .env("SHIPIT_P12_PASS", password)
         .output()
         .context("failed to run openssl pkcs12")?;
     if !output.status.success() {

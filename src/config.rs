@@ -100,7 +100,9 @@ pub fn resolve_layout(cwd: &Path, explicit_dir: Option<&Path>) -> Result<RepoLay
             if cwd_canon != repo_root && has_app_marker(&cwd_canon) {
                 cwd_canon
             } else if !has_app_marker(&repo_root) {
-                workflow_configured_dir(&repo_root).unwrap_or_else(|| repo_root.clone())
+                manifest_configured_app_dir(&repo_root)
+                    .or_else(|| workflow_configured_dir(&repo_root))
+                    .unwrap_or_else(|| repo_root.clone())
             } else {
                 repo_root.clone()
             }
@@ -117,6 +119,15 @@ pub fn resolve_layout(cwd: &Path, explicit_dir: Option<&Path>) -> Result<RepoLay
         app_dir,
         app_rel,
     })
+}
+
+fn manifest_configured_app_dir(repo_root: &Path) -> Option<PathBuf> {
+    let manifest_path = repo_root.join(crate::manifest::MANIFEST_FILE);
+    let manifest = crate::manifest::ShipitManifest::load_file(&manifest_path).ok()?;
+    let rel = manifest.app.dir?;
+    let candidate = repo_root.join(rel);
+    let canon = candidate.canonicalize().ok()?;
+    (canon.is_dir() && canon.starts_with(repo_root)).then_some(canon)
 }
 
 /// If the repo root itself is not an NSH app, inspect generated shipping workflows

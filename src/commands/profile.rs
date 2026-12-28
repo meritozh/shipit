@@ -297,7 +297,7 @@ pub fn find_all_vault_profiles(
     for (bid, caps) in targets {
         let found = find_vault_profile(vault, platform, channel, bid)?.with_context(|| {
             format!(
-                "vault is missing {platform} {channel} profile for `{bid}`. Run `apple-ship profile sync --platform {platform} --channel {channel}` locally first."
+                "vault is missing {platform} {channel} profile for `{bid}`. Run `shipit profile sync --platform {platform} --channel {channel}` locally first."
             )
         })?;
         if caps.has_verifiable_entitlements(platform) {
@@ -397,7 +397,7 @@ fn ensure_profile_in_vault_outcome(
             .collect();
         if enabled.is_empty() {
             bail!(
-                "no enabled {platform} devices registered in App Store Connect. Connect your device and run `apple-ship device add`."
+                "no enabled {platform} devices registered in App Store Connect. Connect your device and run `shipit device add`."
             );
         }
         enabled
@@ -475,7 +475,7 @@ fn ensure_profile_in_vault_outcome(
         p.name == expected_name
             || (p.profile_type == profile_type.as_api_str()
                 && p.bundle_id_resource_id.as_deref() == Some(bundle.id.as_str())
-                && p.name.starts_with("apple-ship "))
+                && (p.name.starts_with("shipit ") || p.name.starts_with("apple-ship ")))
     }) {
         let _ = asc.delete_profile(&old.id);
     }
@@ -666,18 +666,18 @@ fn format_entitlement_issues(
         if from_vault_readonly {
             let first = &issues[0];
             msg.push_str(&format!(
-                "  3. Run `apple-ship profile sync --platform {} --channel {}` locally to regenerate and push the updated profile(s) to Vault.",
+                "  3. Run `shipit profile sync --platform {} --channel {}` locally to regenerate and push the updated profile(s) to Vault.",
                 first.platform, first.channel
             ));
         } else {
             msg.push_str(
-                "  3. Re-run this command; apple-ship will automatically regenerate and sync the updated profile(s).",
+                "  3. Re-run this command; shipit will automatically regenerate and sync the updated profile(s).",
             );
         }
     } else if from_vault_readonly {
         let first = &issues[0];
         msg.push_str(&format!(
-            "\nEnsure the required capabilities are enabled on each Bundle ID URL above, then run `apple-ship profile sync --platform {} --channel {}` locally to regenerate and push the updated profile(s) to Vault.",
+            "\nEnsure the required capabilities are enabled on each Bundle ID URL above, then run `shipit profile sync --platform {} --channel {}` locally to regenerate and push the updated profile(s) to Vault.",
             first.platform, first.channel
         ));
     } else {
@@ -739,7 +739,7 @@ fn save_remote_profile_bytes_to_vault(
 }
 
 fn profile_name(platform: Platform, channel: Channel, bundle_id: &str) -> String {
-    format!("apple-ship {platform} {channel} {bundle_id}")
+    format!("shipit {platform} {channel} {bundle_id}")
 }
 
 fn sanitize_bundle_id_name(app_name: &str, bundle_id: &str) -> String {
@@ -926,7 +926,7 @@ mod tests {
             .collect();
         let ro_msg = format_entitlement_issues(&readonly_issues, true);
         assert!(ro_msg.contains("identifiers/list/bundleId"));
-        assert!(ro_msg.contains("apple-ship profile sync --platform ios --channel development"));
+        assert!(ro_msg.contains("shipit profile sync --platform ios --channel development"));
     }
 
     #[test]
@@ -948,9 +948,9 @@ mod tests {
         let app_dir = tmp.path().join("app");
         fs::create_dir_all(&app_dir).unwrap();
         fs::write(
-            app_dir.join("apple-ship.toml"),
+            app_dir.join("shipit.toml"),
             r#"
-[[extensions]]
+[[app.extensions]]
 bundle_id = "io.augite.stranger.PacketTunnel"
 name = "PacketTunnel"
 "#,
@@ -1040,7 +1040,7 @@ name = "PacketTunnel"
         assert!(msg.contains("io.augite.stranger.PacketTunnel"));
         assert!(msg.contains("group.io.augite.stranger"));
         assert!(msg.contains("profile currently grants []"));
-        assert!(msg.contains("apple-ship profile sync --platform ios --channel app-store"));
+        assert!(msg.contains("shipit profile sync --platform ios --channel app-store"));
 
         let good_ext_bytes = base64::engine::general_purpose::STANDARD
             .decode(sample_profile_b64(

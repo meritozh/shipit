@@ -905,7 +905,7 @@ mod tests {
             "id": "PROF1",
             "type": "profiles",
             "attributes": {
-                "name": "apple-ship ios app-store com.demo.app",
+                "name": "shipit ios app-store com.demo.app",
                 "profileType": "IOS_APP_STORE",
                 "profileState": "ACTIVE",
                 "uuid": "uuid-123",

@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use std::process::Command;
@@ -9,10 +9,119 @@ use serde::{Deserialize, Serialize};
 use crate::bundle::BUILD_STRIPPED_ENVS;
 use crate::policy::{Channel, Platform};
 
-pub const MANIFEST_FILE: &str = "apple-ship.toml";
+pub const MANIFEST_FILE: &str = "shipit.toml";
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShipitManifest {
+    #[serde(default)]
+    pub workspace: WorkspaceConfig,
+    #[serde(default)]
+    pub providers: ProvidersConfig,
+    #[serde(default)]
+    pub app: ProjectManifest,
+    #[serde(default)]
+    pub services: BTreeMap<String, ServiceSpec>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceConfig {
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub shared: Vec<PathBuf>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProvidersConfig {
+    #[serde(default)]
+    pub gcp: Option<GcpProvider>,
+    #[serde(default)]
+    pub cloudflare: Option<CloudflareProvider>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GcpProvider {
+    pub project: String,
+    pub zone: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CloudflareProvider {
+    #[serde(default)]
+    pub token_secret: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum InfraSpec {
+    Directory(PathBuf),
+    Table { directory: PathBuf },
+}
+
+impl InfraSpec {
+    pub fn directory(&self) -> &Path {
+        match self {
+            Self::Directory(p) | Self::Table { directory: p } => p.as_path(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceSpec {
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
+    #[serde(default)]
+    pub watch: Vec<PathBuf>,
+    #[serde(default)]
+    pub infra: Option<InfraSpec>,
+    #[serde(default)]
+    pub commands: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+}
+
+impl ShipitManifest {
+    pub fn load_file(path: &Path) -> Result<Self> {
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read {}", path.display()))?;
+        toml::from_str::<ShipitManifest>(&text)
+            .with_context(|| format!("invalid {MANIFEST_FILE} at {}", path.display()))
+    }
+
+    /// Walk ancestors from `start` to locate the nearest `shipit.toml`.
+    pub fn discover(start: &Path) -> Result<Option<(PathBuf, Self)>> {
+        let canon = start.canonicalize().unwrap_or_else(|_| start.to_path_buf());
+        let Some(root) = canon
+            .ancestors()
+            .find(|dir| dir.join(MANIFEST_FILE).is_file())
+        else {
+            return Ok(None);
+        };
+        let manifest = Self::load_file(&root.join(MANIFEST_FILE))?;
+        Ok(Some((root.to_path_buf(), manifest)))
+    }
+
+    pub fn has_services_workspace(&self, root: &Path) -> bool {
+        !self.services.is_empty()
+            || self.providers.gcp.is_some()
+            || self.providers.cloudflare.is_some()
+            || root.join(crate::tools::LOCK_FILE).is_file()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectManifest {
+    #[serde(default)]
+    pub dir: Option<PathBuf>,
     #[serde(default)]
     pub hooks: HooksConfig,
     #[serde(default)]
@@ -32,6 +141,7 @@ pub struct ProjectManifest {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AssetsConfig {
     #[serde(default, alias = "all", alias = "common")]
     pub paths: Vec<AssetEntry>,
@@ -97,6 +207,7 @@ struct NshExtensionCapabilities {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct HooksConfig {
     #[serde(default)]
     pub pre_build: Vec<String>,
@@ -107,6 +218,7 @@ pub struct HooksConfig {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CapabilitiesConfig {
     #[serde(default)]
     pub app_groups: Vec<String>,
@@ -117,6 +229,7 @@ pub struct CapabilitiesConfig {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExtensionConfig {
     pub bundle_id: String,
     #[serde(default)]
@@ -206,15 +319,28 @@ impl CapabilitiesConfig {
 }
 
 impl ProjectManifest {
-    /// Load optional `apple-ship.toml` from `app_dir`, and enrich capabilities from `nsh.json`
+    /// Load optional `[app]` section from `shipit.toml` (in `app_dir`, or in an ancestor
+    /// whose `[app].dir` points to `app_dir`), and enrich capabilities from `nsh.json`
     /// entitlements if present.
     pub fn load(app_dir: &Path) -> Result<Self> {
-        let path = app_dir.join(MANIFEST_FILE);
-        let mut manifest = if path.is_file() {
-            let text = fs::read_to_string(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?;
-            toml::from_str::<ProjectManifest>(&text)
-                .with_context(|| format!("invalid {MANIFEST_FILE} at {}", path.display()))?
+        let local_path = app_dir.join(MANIFEST_FILE);
+        let mut manifest = if local_path.is_file() {
+            ShipitManifest::load_file(&local_path)?.app
+        } else if let Some((root, root_manifest)) = ShipitManifest::discover(app_dir)? {
+            let app_canon = app_dir
+                .canonicalize()
+                .unwrap_or_else(|_| app_dir.to_path_buf());
+            let target_dir = root_manifest
+                .app
+                .dir
+                .as_ref()
+                .map(|rel| root.join(rel))
+                .and_then(|p| p.canonicalize().ok());
+            if target_dir.as_deref() == Some(app_canon.as_path()) {
+                root_manifest.app
+            } else {
+                ProjectManifest::default()
+            }
         } else {
             ProjectManifest::default()
         };
@@ -263,23 +389,26 @@ impl ProjectManifest {
         for entry in self.assets.paths.iter().chain(platform_entries.iter()) {
             let (raw_src, raw_dest, raw_entitlements, location) = match entry {
                 AssetEntry::Path(s) => (s.as_str(), None, None, AssetLocation::Resources),
-                AssetEntry::Detailed(m) => {
-                    (m.src.as_str(), m.dest.as_deref(), m.entitlements.as_deref(), m.location)
-                }
+                AssetEntry::Detailed(m) => (
+                    m.src.as_str(),
+                    m.dest.as_deref(),
+                    m.entitlements.as_deref(),
+                    m.location,
+                ),
             };
             if location == AssetLocation::Helpers && platform != Platform::MacOs {
-                bail!("invalid {MANIFEST_FILE} [assets] entry: helpers require macos");
+                bail!("invalid {MANIFEST_FILE} [app.assets] entry: helpers require macos");
             }
             let src_trimmed = raw_src.trim();
             if src_trimmed.is_empty() {
-                bail!("invalid {MANIFEST_FILE} [assets] entry: `src` must not be empty");
+                bail!("invalid {MANIFEST_FILE} [app.assets] entry: `src` must not be empty");
             }
             let dest_input = match raw_dest {
                 Some(d) => {
                     let trimmed = d.trim();
                     if trimmed.is_empty() {
                         bail!(
-                            "invalid {MANIFEST_FILE} [assets] entry for `{src_trimmed}`: `dest` must not be empty"
+                            "invalid {MANIFEST_FILE} [app.assets] entry for `{src_trimmed}`: `dest` must not be empty"
                         );
                     }
                     trimmed
@@ -289,7 +418,7 @@ impl ProjectManifest {
             let dest = normalize_asset_dest(dest_input, src_trimmed)?;
             if !seen_dests.insert((location, dest.clone())) {
                 bail!(
-                    "duplicate {MANIFEST_FILE} [assets] destination `{}` for platform {platform}",
+                    "duplicate {MANIFEST_FILE} [app.assets] destination `{}` for platform {platform}",
                     dest.display()
                 );
             }
@@ -298,7 +427,7 @@ impl ProjectManifest {
                     let trimmed = raw.trim();
                     if trimmed.is_empty() {
                         bail!(
-                            "invalid {MANIFEST_FILE} [assets] entry for `{src_trimmed}`: `entitlements` must not be empty"
+                            "invalid {MANIFEST_FILE} [app.assets] entry for `{src_trimmed}`: `entitlements` must not be empty"
                         );
                     }
                     Some(PathBuf::from(trimmed))
@@ -430,9 +559,9 @@ impl ProjectManifest {
             for key in BUILD_STRIPPED_ENVS {
                 cmd.env_remove(key);
             }
-            cmd.env("APPLE_SHIP_PLATFORM", platform.as_str());
+            cmd.env("SHIPIT_PLATFORM", platform.as_str());
             if let Some(ch) = channel {
-                cmd.env("APPLE_SHIP_CHANNEL", ch.as_str());
+                cmd.env("SHIPIT_CHANNEL", ch.as_str());
             }
             let status = cmd
                 .status()
@@ -453,14 +582,14 @@ fn normalize_asset_dest(raw_dest: &str, src_label: &str) -> Result<PathBuf> {
             Component::Normal(seg) => cleaned.push(seg),
             Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
                 bail!(
-                    "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the selected bundle directory"
+                    "invalid {MANIFEST_FILE} [app.assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the selected bundle directory"
                 );
             }
         }
     }
     if cleaned.as_os_str().is_empty() {
         bail!(
-            "invalid {MANIFEST_FILE} [assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the selected bundle directory"
+            "invalid {MANIFEST_FILE} [app.assets] destination `{raw_dest}` (for `{src_label}`): dest must be a clean relative path inside the selected bundle directory"
         );
     }
     Ok(cleaned)
@@ -618,19 +747,39 @@ mod tests {
     }
 
     #[test]
-    fn parses_manifest_and_merges_nsh_entitlements() {
+    fn parses_unified_shipit_manifest_with_app_and_services() {
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join(MANIFEST_FILE),
             r#"
-[hooks]
+[workspace]
+account = "personal"
+shared = ["shipit.toml", "shipit.lock"]
+
+[providers.gcp]
+project = "demo-proj"
+zone = "us-central1-a"
+
+[providers.cloudflare]
+account_id = "acc123"
+
+[app.hooks]
 pre_build = ["./scripts/fetch-core.sh"]
 pre_build_ios = ["./scripts/ios-only.sh"]
 
-[[extensions]]
+[[app.extensions]]
 bundle_id = "com.stranger.app.PacketTunnel"
 name = "Stranger Tunnel"
 info_plists = ["apple/PacketTunnel/Info-iOS.plist"]
+
+[services.api]
+dir = "services/api"
+watch = ["common"]
+infra = "infra"
+[services.api.commands]
+deploy = ["echo", "deploy api"]
+[services.api.env]
+RUST_LOG = "info"
 "#,
         )
         .unwrap();
@@ -648,6 +797,24 @@ info_plists = ["apple/PacketTunnel/Info-iOS.plist"]
 }"#,
         )
         .unwrap();
+
+        let full = ShipitManifest::load_file(&dir.path().join(MANIFEST_FILE)).unwrap();
+        assert_eq!(full.workspace.account.as_deref(), Some("personal"));
+        assert_eq!(full.providers.gcp.as_ref().unwrap().project, "demo-proj");
+        assert_eq!(
+            full.providers
+                .cloudflare
+                .as_ref()
+                .unwrap()
+                .account_id
+                .as_deref(),
+            Some("acc123")
+        );
+        assert!(full.services.contains_key("api"));
+        assert_eq!(
+            full.services["api"].infra.as_ref().unwrap().directory(),
+            Path::new("infra")
+        );
 
         let m = ProjectManifest::load(dir.path()).unwrap();
         assert_eq!(
@@ -674,9 +841,7 @@ info_plists = ["apple/PacketTunnel/Info-iOS.plist"]
         let dir = tempdir().unwrap();
         let m = ProjectManifest {
             hooks: HooksConfig {
-                pre_build: vec![
-                    "echo \"$APPLE_SHIP_PLATFORM:$APPLE_SHIP_CHANNEL\" > hook.out".into(),
-                ],
+                pre_build: vec!["echo \"$SHIPIT_PLATFORM:$SHIPIT_CHANNEL\" > hook.out".into()],
                 ..Default::default()
             },
             ..Default::default()
@@ -693,11 +858,11 @@ info_plists = ["apple/PacketTunnel/Info-iOS.plist"]
         fs::write(
             dir.path().join(MANIFEST_FILE),
             r#"
-[[extensions]]
+[[app.extensions]]
 bundle_id = "io.augite.stranger.PacketTunnel"
 name = "Stranger Tunnel"
 
-[[extensions]]
+[[app.extensions]]
 bundle_id = "io.augite.stranger.Share"
 name = "Share"
 "#,
@@ -786,11 +951,11 @@ name = "Share"
         fs::write(
             dir.path().join(MANIFEST_FILE),
             r#"
-[[extensions]]
+[[app.extensions]]
 bundle_id = "io.augite.stranger.PacketTunnel"
 name = "Stranger Tunnel"
 
-[[extensions]]
+[[app.extensions]]
 bundle_id = "io.augite.stranger.Widget"
 name = "Widget"
 "#,
@@ -888,7 +1053,7 @@ name = "Widget"
         fs::write(
             dir.path().join(MANIFEST_FILE),
             r#"
-[assets]
+[app.assets]
 paths = [
   "./shared/data.json",
   { from = "shared/tool", to = "bin/tool", entitlements = "packaging/tool.entitlements" },
@@ -970,7 +1135,7 @@ ios = [
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join(MANIFEST_FILE),
-            r#"[assets]
+            r#"[app.assets]
 paths = ["tool"]
 macos = [{ src = "bin/tool", dest = "./tool", location = "helpers" }]
 "#,
@@ -989,7 +1154,7 @@ macos = [{ src = "bin/tool", dest = "./tool", location = "helpers" }]
         let dir = tempdir().unwrap();
         fs::write(
             dir.path().join(MANIFEST_FILE),
-            "[assets]\nmacos = [{ src = 'tool', locaton = 'helpers' }]",
+            "[app.assets]\nmacos = [{ src = 'tool', locaton = 'helpers' }]",
         )
         .unwrap();
         assert!(ProjectManifest::load(dir.path()).is_err());
@@ -999,43 +1164,43 @@ macos = [{ src = "bin/tool", dest = "./tool", location = "helpers" }]
     fn rejects_invalid_asset_entries() {
         let cases = [
             (
-                "[assets]\nmacos = [{ src = 'foo', location = 'helpers', dest = 'bin/../../escape' }]",
+                "[app.assets]\nmacos = [{ src = 'foo', location = 'helpers', dest = 'bin/../../escape' }]",
                 "clean relative path",
             ),
             (
-                "[assets]\nmacos = [{ src = 'foo', location = 'helpers', dest = '/abs' }]",
+                "[app.assets]\nmacos = [{ src = 'foo', location = 'helpers', dest = '/abs' }]",
                 "clean relative path",
             ),
             (
-                "[assets]\nios = [{ src = 'foo', location = 'helpers' }]",
+                "[app.assets]\nios = [{ src = 'foo', location = 'helpers' }]",
                 "helpers require macos",
             ),
             (
-                "[assets]\nmacos = [{ src = 'a', location = 'helpers' }, { src = 'b', location = 'helpers', dest = './a' }]",
+                "[app.assets]\nmacos = [{ src = 'a', location = 'helpers' }, { src = 'b', location = 'helpers', dest = './a' }]",
                 "duplicate",
             ),
             (
-                "[assets]\nmacos = [\"\"]\n",
+                "[app.assets]\nmacos = [\"\"]\n",
                 "must not be empty",
             ),
             (
-                "[assets]\nmacos = [{ src = \"foo\", dest = \"../escape\" }]\n",
+                "[app.assets]\nmacos = [{ src = \"foo\", dest = \"../escape\" }]\n",
                 "clean relative path",
             ),
             (
-                "[assets]\nmacos = [{ src = \"foo\", dest = \"/abs/path\" }]\n",
+                "[app.assets]\nmacos = [{ src = \"foo\", dest = \"/abs/path\" }]\n",
                 "clean relative path",
             ),
             (
-                "[assets]\nmacos = [{ src = \"foo\", dest = \"./\" }]\n",
+                "[app.assets]\nmacos = [{ src = \"foo\", dest = \"./\" }]\n",
                 "clean relative path",
             ),
             (
-                "[assets]\npaths = [{ src = \"a\", dest = \"same/path\" }]\nmacos = [{ src = \"b\", dest = \"./same/path\" }]\n",
+                "[app.assets]\npaths = [{ src = \"a\", dest = \"same/path\" }]\nmacos = [{ src = \"b\", dest = \"./same/path\" }]\n",
                 "duplicate",
             ),
             (
-                "[assets]\nmacos = [{ src = \"a\", entitlements = \"   \" }]\n",
+                "[app.assets]\nmacos = [{ src = \"a\", entitlements = \"   \" }]\n",
                 "entitlements",
             ),
         ];
@@ -1057,7 +1222,7 @@ macos = [{ src = "bin/tool", dest = "./tool", location = "helpers" }]
         fs::write(
             dir.path().join(MANIFEST_FILE),
             r#"
-[assets]
+[app.assets]
 macos = [
   { src = "generated/not-built-yet", dest = "engines/host" },
 ]

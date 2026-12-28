@@ -75,7 +75,7 @@ pub fn warm_cache(
     project_manifest: &crate::manifest::ProjectManifest,
 ) -> Result<()> {
     project_manifest.run_pre_build(root, Platform::MacOs, None)?;
-    let out_dir = root.join("target/apple-ship");
+    let out_dir = root.join("target/shipit");
     let nsh_out = out_dir.join("nsh-out");
     build_nsh_macos(root, &nsh_out, None, &[])?;
     if out_dir.exists() {
@@ -513,7 +513,7 @@ fn resign_macos_nsh_app_and_extensions(
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp_dir =
-        std::env::temp_dir().join(format!("apple-ship-ent-{}-{nonce}", std::process::id()));
+        std::env::temp_dir().join(format!("shipit-ent-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&tmp_dir)?;
 
     let res = (|| -> Result<()> {
@@ -556,7 +556,7 @@ fn resign_macos_nsh_app_and_extensions(
                 let ext_prof = ctx.profiles.iter().find(|p| p.meta.bundle_id == ext_bid);
                 if is_app_store && ext_prof.is_none() {
                     bail!(
-                        "missing Mac App Store provisioning profile for extension `{ext_bid}` (add it to `apple-ship.toml` `[[extensions]]`)"
+                        "missing Mac App Store provisioning profile for extension `{ext_bid}` (add it to `shipit.toml` `[[app.extensions]]`)"
                     );
                 }
                 if let Some(prof) = ext_prof {
@@ -728,7 +728,7 @@ fn ship_nsh_developer_id(
     project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
-    let out_dir = root.join("target/apple-ship");
+    let out_dir = root.join("target/shipit");
     let nsh_out = out_dir.join("nsh-out");
     let updater_dir = out_dir.join(NSH_UPDATER_DIR);
     if updater_dir.exists() {
@@ -776,7 +776,7 @@ fn ship_nsh_developer_id(
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp_dir =
-            std::env::temp_dir().join(format!("apple-ship-ent-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("shipit-ent-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&tmp_dir)?;
         let sign_res = (|| -> Result<()> {
             let app_ent_map = nsh_macos_app_entitlements(root);
@@ -912,7 +912,7 @@ fn prepare_nsh_updater_assets(
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
         let key_path = tmp.join(format!(
-            "apple-ship-nsh-updater-{}.secret",
+            "shipit-nsh-updater-{}.secret",
             std::process::id()
         ));
         fs::write(&key_path, key_material)?;
@@ -966,7 +966,7 @@ fn ship_macos_app_store(
         .installer_identity
         .as_deref()
         .context("Mac App Store build requires a Mac Installer Distribution certificate")?;
-    let out_dir = root.join("target/apple-ship/macos-app-store");
+    let out_dir = root.join("target/shipit/macos-app-store");
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
@@ -1073,14 +1073,14 @@ fn ship_ios_distribution(
     let _profile = ctx
         .primary_profile()
         .context("iOS distribution build requires a provisioning profile")?;
-    let out_dir = root.join(format!("target/apple-ship/ios-{}", channel.as_str()));
+    let out_dir = root.join(format!("target/shipit/ios-{}", channel.as_str()));
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
     fs::create_dir_all(&out_dir)?;
 
     if !ios_assets.is_empty() {
-        bail!("apple-ship.toml [assets] is not yet supported for iOS .ipa packages");
+        bail!("shipit.toml [app.assets] is not yet supported for iOS .ipa packages");
     }
     prepare_nsh_ios_extension_plists(root, config)?;
     let mut cmd = build_cmd("nsh");
@@ -1118,14 +1118,14 @@ fn build_ios_development(
     let _profile = ctx
         .primary_profile()
         .context("iOS device deployment requires an IOS_APP_DEVELOPMENT provisioning profile")?;
-    let out_dir = root.join("target/apple-ship/ios-dev");
+    let out_dir = root.join("target/shipit/ios-dev");
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
     fs::create_dir_all(&out_dir)?;
 
     if !ios_assets.is_empty() {
-        bail!("apple-ship.toml [assets] is not yet supported for iOS .ipa packages");
+        bail!("shipit.toml [app.assets] is not yet supported for iOS .ipa packages");
     }
     prepare_nsh_ios_extension_plists(root, config)?;
     let mut cmd = build_cmd("nsh");
@@ -1154,7 +1154,7 @@ fn build_macos_development(
     project_manifest: &ProjectManifest,
 ) -> Result<PathBuf> {
     let macos_assets = project_manifest.resolved_assets(Platform::MacOs)?;
-    let out_dir = root.join("target/apple-ship/macos-dev");
+    let out_dir = root.join("target/shipit/macos-dev");
     if out_dir.exists() {
         fs::remove_dir_all(&out_dir)?;
     }
@@ -1214,7 +1214,7 @@ fn build_macos_development(
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let tmp_dir =
-            std::env::temp_dir().join(format!("apple-ship-ent-{}-{nonce}", std::process::id()));
+            std::env::temp_dir().join(format!("shipit-ent-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&tmp_dir)?;
         let sign_res = (|| -> Result<()> {
             let app_ent_file = if let Some(app_ent_map) = nsh_macos_app_entitlements(root) {
@@ -1278,6 +1278,8 @@ fn sign_macos_app_bundle(
 }
 
 pub(crate) const BUILD_STRIPPED_ENVS: &[&str] = &[
+    "SHIPIT_VAULT_KEY",
+    "SHIPIT_VAULT_REPO",
     "APPLE_VAULT_KEY",
     "APPLE_VAULT_REPO",
     "APPLE_API_KEY",

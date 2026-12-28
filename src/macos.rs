@@ -12,7 +12,7 @@ pub fn env_nonempty(key: &str) -> Option<String> {
 
 pub fn require_github_actions() -> Result<()> {
     if env_nonempty("GITHUB_ACTIONS").as_deref() != Some("true") {
-        bail!("apple-ship ci only runs on GitHub Actions.");
+        bail!("shipit ci only runs on GitHub Actions.");
     }
     Ok(())
 }
@@ -143,7 +143,7 @@ pub fn write_github_output_multiline(key: &str, values: &[String]) -> Result<()>
             .create(true)
             .append(true)
             .open(&path)?;
-        let mut delimiter = String::from("__APPLE_SHIP_EOF__");
+        let mut delimiter = String::from("__SHIPIT_EOF__");
         while joined.contains(&delimiter) {
             delimiter.push('_');
         }
@@ -233,10 +233,7 @@ impl TempKeychain {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let path = tmp.join(format!(
-            "apple-ship-{}-{nonce}.keychain-db",
-            std::process::id()
-        ));
+        let path = tmp.join(format!("shipit-{}-{nonce}.keychain-db", std::process::id()));
         let password = env_nonempty("KEYCHAIN_PASSWORD")
             .unwrap_or_else(|| format!("as-{}-{nonce}", std::process::id()));
 
@@ -407,9 +404,9 @@ fn set_user_keychains(list: &[String]) -> Result<()> {
     run("security", &args).map(|_| ())
 }
 
-/// Remove any orphaned `apple-ship-<PID>-*.keychain-db` files and search-list entries
+/// Remove any orphaned `shipit-<PID>-*.keychain-db` files and search-list entries
 /// left behind by processes that crashed or were killed with SIGKILL.
-/// Live concurrent `apple-ship` processes are never touched.
+/// Live concurrent `shipit` processes are never touched.
 pub fn cleanup_stale_temp_keychains(tmp_dir: &Path) {
     let current = current_user_keychains();
     let mut stale_paths: Vec<PathBuf> = Vec::new();
@@ -453,7 +450,9 @@ fn is_dead_temp_keychain(path: &Path) -> bool {
 }
 
 fn parse_temp_keychain_pid(filename: &str) -> Option<u32> {
-    let rest = filename.strip_prefix("apple-ship-")?;
+    let rest = filename
+        .strip_prefix("shipit-")
+        .or_else(|| filename.strip_prefix("apple-ship-"))?;
     let stem = rest.strip_suffix(".keychain-db")?;
     let (pid_str, nonce) = stem.split_once('-')?;
     if nonce.is_empty() {
@@ -509,7 +508,7 @@ pub fn notarize_with_asc_key(
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     let key_path = tmp.join(format!(
-        "apple-ship-notary-{}-{key_id}.p8",
+        "shipit-notary-{}-{key_id}.p8",
         std::process::id()
     ));
     fs::write(&key_path, p8_pem)?;
@@ -542,7 +541,7 @@ pub fn upload_to_app_store(
     let tmp = std::env::var("RUNNER_TEMP")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    let keys_dir = tmp.join(format!("apple-ship-altool-keys-{}", std::process::id()));
+    let keys_dir = tmp.join(format!("shipit-altool-keys-{}", std::process::id()));
     fs::create_dir_all(&keys_dir)?;
     let key_path = keys_dir.join(format!("AuthKey_{key_id}.p8"));
     fs::write(&key_path, p8_pem)?;
@@ -633,7 +632,7 @@ fn install_macos_dmg_into(dmg: &Path, dest_dir: &Path) -> Result<PathBuf> {
     if !dmg.is_file() {
         bail!("DMG file not found: {}", dmg.display());
     }
-    let mountpoint = temp_keychain_dir().join(format!("apple-ship-mount-{}", next_unique_suffix()));
+    let mountpoint = temp_keychain_dir().join(format!("shipit-mount-{}", next_unique_suffix()));
     fs::create_dir_all(&mountpoint)
         .with_context(|| format!("failed to create mountpoint {}", mountpoint.display()))?;
     let mut guard = MountGuard {
@@ -703,8 +702,8 @@ fn install_macos_app_bundle(src_app: &Path, dest_dir: &Path) -> Result<PathBuf> 
     }
 
     let suffix = next_unique_suffix();
-    let staging_app = dest_dir.join(format!(".{app_name}.apple-ship-staging-{suffix}"));
-    let backup_app = dest_dir.join(format!(".{app_name}.apple-ship-backup-{suffix}"));
+    let staging_app = dest_dir.join(format!(".{app_name}.shipit-staging-{suffix}"));
+    let backup_app = dest_dir.join(format!(".{app_name}.shipit-backup-{suffix}"));
 
     if let Err(err) = run(
         "ditto",
@@ -771,7 +770,7 @@ mod tests {
 
     #[test]
     fn empty_env_is_none() {
-        assert_eq!(env_nonempty("APPLE_SHIP_TEST_UNSET_VAR_XYZ"), None);
+        assert_eq!(env_nonempty("SHIPIT_TEST_UNSET_VAR_XYZ"), None);
     }
 
     #[test]
@@ -805,11 +804,15 @@ mod tests {
     #[test]
     fn parses_temp_keychain_pid_and_checks_liveness() {
         assert_eq!(
+            parse_temp_keychain_pid("shipit-12345-9999999.keychain-db"),
+            Some(12345)
+        );
+        assert_eq!(
             parse_temp_keychain_pid("apple-ship-12345-9999999.keychain-db"),
             Some(12345)
         );
         assert_eq!(parse_temp_keychain_pid("login.keychain-db"), None);
-        assert_eq!(parse_temp_keychain_pid("apple-ship.keychain-db"), None);
+        assert_eq!(parse_temp_keychain_pid("shipit.keychain-db"), None);
         assert!(is_pid_alive(std::process::id()));
         // PID 99_999_999 cannot exist on macOS (PID_MAX is 99999).
         assert!(!is_pid_alive(99_999_999));

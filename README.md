@@ -1,67 +1,96 @@
-<p align="center">
-  <img src="assets/logo.png" alt="apple-ship" width="720" />
-</p>
+# shipit
 
-<p align="center">
-  Minimal CLI to sign, package, and ship macOS &amp; iOS NSH apps — locally or via GitHub Actions.
-</p>
+Unified CLI to sign, package, and ship **NSH macOS & iOS apps** and **backend services** from one private Git vault, one interface, and one `shipit.toml` manifest.
 
-All signing assets (API key, certificates, provisioning profiles) live in your own **private Git Vault** and are loaded into a disposable temporary keychain, never touching macOS `login.keychain`.
+All signing assets (App Store Connect API key, certificates, provisioning profiles) and service secrets live in your own **private Git Vault** (`~/.vault/shipit/<account>`). Apple signing always uses a disposable temporary keychain and never touches macOS `login.keychain`.
 
 ## Install
 
 ```bash
-cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
+cargo install shipit --git https://github.com/meritozh/shipit --locked
 ```
 
-## Usage
-
-### 1. Connect your Apple account & Vault (once)
+## 1. Connect your account & Vault (once)
 
 ```bash
-# First time: initialize an empty private Git repo as your vault
-apple-ship account add personal \
-  --vault git@github.com:you/apple-ship-vault.git \
+# Connect a private GitHub vault (for services + optional Apple signing)
+shipit account add personal --vault owner/shipit-vault
+
+# Or initialize with Apple App Store Connect credentials immediately
+shipit account add personal \
+  --vault owner/shipit-vault \
   --issuer <ISSUER_UUID> \
   --key ~/Downloads/AuthKey_XXXXXXXXXX.p8
 
-# On another Mac: restore automatically from the vault
-apple-ship account add personal --vault git@github.com:you/apple-ship-vault.git
+# Add Apple credentials later to an existing vault
+shipit auth login apple --issuer <ISSUER_UUID> --key ~/Downloads/AuthKey_XXXXXXXXXX.p8
 ```
 
-> Have an existing `.p12` certificate (e.g. Developer ID)? Import it once with `apple-ship cert import <path/to/cert.p12>`.
-
-### 2. Develop & ship locally
-
-Run inside your NSH app repo (certs, devices, and profiles are synced automatically):
+Vault & secrets management:
 
 ```bash
-apple-ship dev                                                    # run with hot reload
-apple-ship ship --platform ios --channel development --install    # build, sign & install on connected iOS device (--platform macos,ios for both)
-apple-ship ship --platform macos --channel developer-id           # build, sign & package locally (add --install to install to /Applications)
-apple-ship ship --platform macos,ios --channel app-store --upload # build, sign & upload both platforms to TestFlight / App Store
+shipit vault status | sync | backup
+shipit secret list | get <key> | set <key> | import <key> --file <path> | export <key> --file <path> | delete <key>
+shipit auth login|logout|status <gcp|cloudflare|apple>
 ```
 
-### 3. Ship via GitHub Actions
+## 2. Ship NSH Apps (macOS & iOS)
 
 ```bash
-apple-ship setup --platform macos --channel developer-id    # configure vault deploy key, secrets & CI workflow
-apple-ship release patch                                    # bump version, tag & push to trigger CI
+shipit dev                                                    # run with hot reload
+shipit ship --platform ios --channel development --install    # build, sign & install on connected iOS device
+shipit ship --platform macos --channel developer-id           # build, sign & package locally (add --install for /Applications)
+shipit ship --platform macos,ios --channel app-store --upload # build, sign & upload to TestFlight / App Store
+shipit setup --platform macos --channel developer-id          # configure GitHub Actions workflow & vault deploy key
+shipit release patch                                          # bump version, commit, tag & push to trigger CI
 ```
 
-Run `apple-ship --help` for full commands (`account`, `cert`, `device`, `profile`, `refresh`, `completions`, etc.) and options.
+## 3. Ship Backend Services
 
-## Embed a macOS helper
+```bash
+shipit setup                 # install locked tools (shipit.lock), sync vault, check auth, terraform init
+shipit doctor                # verify tools, provider auth & terraform validate
+shipit changed               # show services whose inputs changed since last ship
+shipit ship --dry-run        # preview changed services to deploy
+shipit ship [service]        # incrementally deploy changed services (or one explicit service)
+shipit plan | status | logs | restart | ssh | destroy [service]
+shipit <service> <cmd> [...] # run a custom service command
+shipit tools list|install|update|clean
+shipit exec <cmd...>         # run a command with workspace locked tools & provider env
+```
 
-In `apple-ship.toml`, select `location = "helpers"` for a macOS asset to place it
-under `Contents/Helpers`. The default remains `Contents/Resources`. Destinations
-are relative to the selected directory and cannot contain `..`. Embedded Mach-O
-executables are signed before the enclosing app.
+## Unified `shipit.toml`
+
+One manifest describes workspace defaults, providers, NSH app packaging, and inline service definitions:
 
 ```toml
-[hooks]
+[workspace]
+account = "personal"
+shared = ["shipit.toml", "shipit.lock"]
+
+[providers.gcp]
+project = "my-project"
+zone = "us-central1-a"
+
+[providers.cloudflare]
+token_secret = "providers/cloudflare/api-token"
+account_id = "your-account-id"
+
+[app]
+dir = "."
+
+[app.hooks]
 pre_build_macos = ["cargo build --locked --release --bin worker"]
 
-[assets]
+[app.assets]
 macos = [{ src = "target/release/worker", dest = "worker", location = "helpers" }]
+
+[services.web]
+dir = "web"
+watch = ["common"]
+infra = "infra"
+
+[services.web.commands]
+deploy = ["echo", "publish web"]
+status = ["echo", "ready"]
 ```

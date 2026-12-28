@@ -165,7 +165,7 @@ pub fn run(opts: ShipOptions) -> Result<()> {
     Ok(())
 }
 
-/// Core Vault-backed shipping flow shared by both local `apple-ship ship` and `apple-ship ci`.
+/// Core Vault-backed shipping flow shared by both local `shipit ship` and `shipit ci`.
 ///
 /// Accepts one or more platforms (e.g. `[Platform::MacOs, Platform::Ios]`), validating all
 /// requested platforms and preparing all certs/profiles up front before bumping the build number
@@ -235,7 +235,7 @@ pub fn ship_many_with_vault(
                 .cloned()
                 .with_context(|| {
                     format!(
-                        "vault is missing a `{}` certificate. Run `apple-ship cert sync` locally first.",
+                        "vault is missing a `{}` certificate. Run `shipit cert sync` locally first.",
                         role.as_str()
                     )
                 })?;
@@ -293,7 +293,7 @@ pub fn ship_many_with_vault(
         for (_, profiles) in &mut platform_profiles {
             for prof in profiles {
                 let dest = tmp.join(format!(
-                    "apple-ship-profile-{}-{}-{}",
+                    "shipit-profile-{}-{}-{}",
                     std::process::id(),
                     prof.meta.platform,
                     prof.meta.filename
@@ -425,7 +425,7 @@ pub fn import_vault_cert(keychain: &TempKeychain, vc: &crate::vault::VaultCert) 
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
         let single_path = tmp.join(format!(
-            "apple-ship-single-{}-{}.p12",
+            "shipit-single-{}-{}.p12",
             std::process::id(),
             vc.meta.serial
         ));

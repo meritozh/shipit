@@ -1,10 +1,10 @@
 [package]
-name = "apple-ship"
+name = "shipit"
 version = "0.2.0"
 edition = "2021"
-description = "Ship macOS & iOS NSH apps locally or via GitHub Actions"
+description = "Unified CLI to ship NSH macOS/iOS apps and backend services from a shared private Git vault"
 license = "MIT"
-repository = "https://github.com/meritozh/apple-ship"
+repository = "https://github.com/meritozh/shipit"
 publish = false
 
 [dependencies]
@@ -17,9 +17,8 @@ plist = "1"
 rpassword = "7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
 thiserror = "2"
 toml = "0.8"
 ureq = { version = "3", features = ["json"] }
-
-[dev-dependencies]
-tempfile = "3"

@@ -31,7 +31,7 @@ fn run_in_dir(
     if let Some(ch) = channel {
         for &platform in &platforms {
             if !policy::ci_supports(platform, ch) {
-                bail!("apple-ship refresh does not support platform={platform} channel={ch}");
+                bail!("shipit refresh does not support platform={platform} channel={ch}");
             }
         }
     }

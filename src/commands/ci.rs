@@ -25,7 +25,7 @@ pub fn run(
     }
     for &platform in &platforms {
         if !policy::ci_supports(platform, channel) {
-            bail!("apple-ship ci does not support platform={platform} channel={channel}");
+            bail!("shipit ci does not support platform={platform} channel={channel}");
         }
     }
 
@@ -35,19 +35,19 @@ pub fn run(
     detect::ensure_nsh(&root)?;
 
     let (Some(vault_repo), Some(vault_key)) = (
-        macos::env_nonempty("APPLE_VAULT_REPO"),
-        macos::env_nonempty("APPLE_VAULT_KEY"),
+        macos::env_nonempty("SHIPIT_VAULT_REPO"),
+        macos::env_nonempty("SHIPIT_VAULT_KEY"),
     ) else {
         let platform_csv = policy::format_platforms(&platforms);
         bail!(
-            "APPLE_VAULT_REPO and APPLE_VAULT_KEY secrets are required. Run `apple-ship setup --platform {platform_csv} --channel {channel}`."
+            "SHIPIT_VAULT_REPO and SHIPIT_VAULT_KEY secrets are required. Run `shipit setup --platform {platform_csv} --channel {channel}`."
         );
     };
 
     let tmp = std::env::var("RUNNER_TEMP")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
-    let vault_dir = tmp.join("apple-ship-vault");
+    let vault_dir = tmp.join("shipit-vault");
     if vault_dir.exists() {
         let _ = fs::remove_dir_all(&vault_dir);
     }

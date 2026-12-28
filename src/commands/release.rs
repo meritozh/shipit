@@ -97,7 +97,7 @@ fn require_clean(root: &Path) -> Result<()> {
     }
     let text = String::from_utf8_lossy(&output.stdout);
     if !text.trim().is_empty() {
-        bail!("working tree is dirty; commit or stash before `apple-ship release`");
+        bail!("working tree is dirty; commit or stash before `shipit release`");
     }
     Ok(())
 }

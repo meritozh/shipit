@@ -686,8 +686,8 @@ mod tests {
         )
         .unwrap();
         fs::write(
-            root.join("apple-ship.toml"),
-            "[[extensions]]\nbundle_id = \"io.augite.stranger.PacketTunnel\"\ninfo_plists = [\"ext/Info.plist\"]\n",
+            root.join("shipit.toml"),
+            "[[app.extensions]]\nbundle_id = \"io.augite.stranger.PacketTunnel\"\ninfo_plists = [\"ext/Info.plist\"]\n",
         )
         .unwrap();
         fs::create_dir_all(root.join("ext")).unwrap();

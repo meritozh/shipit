@@ -377,7 +377,7 @@ fn read_cargo_meta(root: &Path) -> Result<CargoMeta> {
     let ship_meta = app_doc
         .get("package")
         .and_then(|p| p.get("metadata"))
-        .and_then(|m| m.get("apple-ship"));
+        .and_then(|m| m.get("shipit"));
     let product_name = ship_meta
         .and_then(|m| m.get("product_name"))
         .and_then(|v| v.as_str())

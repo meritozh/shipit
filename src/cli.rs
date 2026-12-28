@@ -1,23 +1,39 @@
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-use anyhow::Result;
+use anyhow::{bail, Result};
 use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 
-use crate::commands::{account, cert, ci, dev, device, profile, refresh, release, setup, ship};
+use crate::commands::{
+    account, auth, cert, ci, dev, device, profile, refresh, release, secret, service, setup, ship,
+    vault,
+};
 use crate::config;
 use crate::detect;
+use crate::manifest::ShipitManifest;
 use crate::policy::{Channel, Platform};
+
+fn resolve_workspace_account(global_account: Option<String>, dir: Option<&Path>) -> Option<String> {
+    if global_account.is_some() {
+        return global_account;
+    }
+    let start = auth::resolve_start_dir(dir).ok()?;
+    ShipitManifest::discover(&start)
+        .ok()
+        .flatten()
+        .and_then(|(_, m)| m.workspace.account)
+}
 
 pub fn run() -> Result<()> {
     let cli = Cli::parse();
-    let global_account = cli.account;
     let global_dir = cli
         .dir
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
+    let global_account = resolve_workspace_account(cli.account, global_dir.as_deref());
+
     match cli.command {
         Commands::Account { command } => match command {
             AccountCommands::Add {
@@ -39,8 +55,45 @@ pub fn run() -> Result<()> {
             }),
             AccountCommands::List => account::list(),
             AccountCommands::Use { name } => account::use_account(&name),
+            AccountCommands::Status => account::status(global_account.as_deref()),
             AccountCommands::Remove { name } => account::remove(&name),
         },
+        Commands::Vault { command } => match command {
+            VaultCommands::Status => vault::status(global_account.as_deref()),
+            VaultCommands::Sync => vault::sync(global_account.as_deref()),
+            VaultCommands::Backup => vault::backup(global_account.as_deref()),
+        },
+        Commands::Secret { command } => match command {
+            SecretCommands::List => secret::list(global_account.as_deref()),
+            SecretCommands::Get { key } => secret::get(global_account.as_deref(), &key),
+            SecretCommands::Set { key } => secret::set(global_account.as_deref(), &key),
+            SecretCommands::Import { key, file } => {
+                secret::import(global_account.as_deref(), &key, file)
+            }
+            SecretCommands::Export { key, file } => {
+                secret::export(global_account.as_deref(), &key, file)
+            }
+            SecretCommands::Delete { key } => secret::delete(global_account.as_deref(), &key),
+        },
+        Commands::Auth {
+            action,
+            provider,
+            issuer,
+            key,
+            key_id,
+            team,
+            no_verify,
+        } => auth::run(auth::AuthOptions {
+            account: global_account,
+            dir: global_dir,
+            action,
+            provider,
+            issuer,
+            key,
+            key_id,
+            team,
+            no_verify,
+        }),
         Commands::Cert { command } => match command {
             CertCommands::List => cert::list(global_account.as_deref()),
             CertCommands::Import {
@@ -94,6 +147,8 @@ pub fn run() -> Result<()> {
             args,
         }),
         Commands::Ship {
+            service,
+            dry_run,
             platform,
             channel,
             upload,
@@ -102,33 +157,127 @@ pub fn run() -> Result<()> {
             no_sync,
             create_cert,
             bump_build,
-        } => ship::run(ship::ShipOptions {
-            account: global_account,
-            dir: global_dir,
-            platforms: platform,
-            channel,
-            upload,
-            install,
-            device_query: device,
-            sync: !no_sync,
-            create_cert,
-            bump_build,
-        }),
+        } => {
+            let has_app_flags = channel.is_some()
+                || platform.is_some()
+                || upload
+                || install
+                || device.is_some()
+                || no_sync
+                || create_cert
+                || bump_build;
+            let has_service_flags = service.is_some() || dry_run;
+            if has_app_flags && has_service_flags {
+                bail!(
+                    "cannot combine NSH app flags (--platform/--channel/...) with a service name or --dry-run"
+                );
+            }
+            if has_app_flags {
+                let channel = channel.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "shipping an NSH app requires --channel <developer-id|app-store|adhoc|development>"
+                    )
+                })?;
+                return ship::run(ship::ShipOptions {
+                    account: global_account,
+                    dir: global_dir,
+                    platforms: platform.unwrap_or_else(|| vec![Platform::MacOs]),
+                    channel,
+                    upload,
+                    install,
+                    device_query: device,
+                    sync: !no_sync,
+                    create_cert,
+                    bump_build,
+                });
+            }
+            if has_service_flags {
+                return service::ship_services(
+                    global_dir.as_deref(),
+                    global_account,
+                    service.as_deref(),
+                    dry_run,
+                );
+            }
+            let start = auth::resolve_start_dir(global_dir.as_deref())?;
+            if let Some((_, m)) = ShipitManifest::discover(&start)? {
+                if !m.services.is_empty() {
+                    return service::ship_services(
+                        global_dir.as_deref(),
+                        global_account,
+                        None,
+                        false,
+                    );
+                }
+            }
+            bail!(
+                "pass --channel <developer-id|app-store|adhoc|development> to ship an NSH app, or define [services] in shipit.toml"
+            )
+        }
         Commands::Setup {
             platform,
             channel,
             vault_key,
             create_cert,
             clean,
-        } => setup::run(setup::Options {
-            account: global_account,
-            dir: global_dir,
-            platforms: platform,
-            channel,
-            vault_key,
-            create_cert,
-            clean,
-        }),
+        } => {
+            let has_app_flags = channel.is_some()
+                || platform.is_some()
+                || vault_key.is_some()
+                || create_cert
+                || clean;
+            if has_app_flags {
+                let channel = channel.ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "configuring an NSH CI workflow requires --channel <developer-id|app-store|adhoc>"
+                    )
+                })?;
+                return setup::run(setup::Options {
+                    account: global_account,
+                    dir: global_dir,
+                    platforms: platform.unwrap_or_else(|| vec![Platform::MacOs]),
+                    channel,
+                    vault_key,
+                    create_cert,
+                    clean,
+                });
+            }
+            let start = auth::resolve_start_dir(global_dir.as_deref())?;
+            if let Some((root, m)) = ShipitManifest::discover(&start)? {
+                if m.has_services_workspace(&root) {
+                    return service::setup_workspace(global_dir.as_deref(), global_account);
+                }
+            }
+            bail!(
+                "pass --channel <developer-id|app-store|adhoc> to configure an NSH CI workflow, or define services/providers in shipit.toml"
+            )
+        }
+        Commands::Doctor => service::doctor(global_dir.as_deref(), global_account),
+        Commands::List => service::list(global_dir.as_deref()),
+        Commands::Changed => service::changed(global_dir.as_deref()),
+        Commands::Plan { service: svc } => {
+            service::plan(global_dir.as_deref(), global_account, svc.as_deref())
+        }
+        Commands::Status { service: svc } => {
+            service::status(global_dir.as_deref(), global_account, svc.as_deref())
+        }
+        Commands::Logs {
+            service: svc,
+            lines,
+        } => service::logs(global_dir.as_deref(), global_account, svc.as_deref(), lines),
+        Commands::Restart { service: svc } => {
+            service::restart(global_dir.as_deref(), global_account, svc.as_deref())
+        }
+        Commands::Ssh { service: svc } => {
+            service::ssh(global_dir.as_deref(), global_account, svc.as_deref())
+        }
+        Commands::Destroy { service: svc } => {
+            service::destroy(global_dir.as_deref(), global_account, &svc)
+        }
+        Commands::Tools { action, tool } => {
+            service::tools_cmd(global_dir.as_deref(), &action, tool.as_deref())
+        }
+        Commands::Exec { argv } => service::exec(global_dir.as_deref(), global_account, &argv),
         Commands::Refresh { platform, channel } => {
             refresh::run(platform, channel, global_dir.as_deref())
         }
@@ -151,24 +300,25 @@ pub fn run() -> Result<()> {
         }
         Commands::Completions { shell } => {
             let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "apple-ship", &mut std::io::stdout());
+            let bin_name = env!("CARGO_PKG_NAME");
+            clap_complete::generate(shell, &mut cmd, bin_name, &mut std::io::stdout());
             Ok(())
         }
+        Commands::Custom(args) => service::custom(global_dir.as_deref(), global_account, &args),
     }
 }
 
 #[derive(Parser)]
 #[command(
-    name = "apple-ship",
-    about = "Minimal Apple account, cert, profile, build, and CI shipping CLI for NSH macOS & iOS apps",
+    about = "Unified CLI to ship NSH macOS/iOS apps and backend services from a shared private Git vault",
     version
 )]
 struct Cli {
-    /// Override the default Apple account name
-    #[arg(long, global = true, env = "APPLE_SHIP_ACCOUNT")]
+    /// Override the default vault account name
+    #[arg(long, global = true, env = "SHIPIT_ACCOUNT")]
     account: Option<String>,
-    /// Subdirectory containing the app inside the git repository (auto-detected if run inside it)
-    #[arg(long, global = true, env = "APPLE_SHIP_DIR")]
+    /// Working directory or app subdirectory inside the repository
+    #[arg(long, global = true, env = "SHIPIT_DIR")]
     dir: Option<String>,
     #[command(subcommand)]
     command: Commands,
@@ -176,12 +326,44 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Manage Apple developer accounts backed by private Git vaults
+    /// Manage accounts backed by private Git vaults
     Account {
         #[command(subcommand)]
         command: AccountCommands,
     },
-    /// Manage signing certificates in the private vault & App Store Connect
+    /// Inspect, sync, and back up the active private Git vault
+    Vault {
+        #[command(subcommand)]
+        command: VaultCommands,
+    },
+    /// Manage secrets stored inside the active private Git vault
+    Secret {
+        #[command(subcommand)]
+        command: SecretCommands,
+    },
+    /// Authenticate providers (gcp, cloudflare, apple)
+    Auth {
+        #[arg(value_parser = ["login", "logout", "status"])]
+        action: String,
+        #[arg(default_value = "gcp", value_parser = ["gcp", "cloudflare", "apple"])]
+        provider: String,
+        /// App Store Connect Issuer UUID (for `auth login apple`)
+        #[arg(long)]
+        issuer: Option<String>,
+        /// App Store Connect API key .p8 file (for `auth login apple`)
+        #[arg(long)]
+        key: Option<PathBuf>,
+        /// App Store Connect Key ID (inferred from AuthKey_<ID>.p8 if omitted)
+        #[arg(long)]
+        key_id: Option<String>,
+        /// 10-character Apple Team ID (auto-detected if omitted)
+        #[arg(long)]
+        team: Option<String>,
+        /// Skip verifying credentials against App Store Connect API
+        #[arg(long)]
+        no_verify: bool,
+    },
+    /// Manage Apple signing certificates in the private vault & App Store Connect
     Cert {
         #[command(subcommand)]
         command: CertCommands,
@@ -191,7 +373,7 @@ enum Commands {
         #[command(subcommand)]
         command: DeviceCommands,
     },
-    /// Manage Bundle IDs & provisioning profiles in the private vault & App Store Connect
+    /// Manage Apple Bundle IDs & provisioning profiles in the private vault & App Store Connect
     Profile {
         #[command(subcommand)]
         command: ProfileCommands,
@@ -201,25 +383,30 @@ enum Commands {
         /// Target platform (macos = AppKit host with vault signing, ios = iOS Simulator)
         #[arg(long, value_enum, default_value_t = Platform::MacOs)]
         platform: Platform,
-        /// Skip running apple-ship.toml pre_build hooks
+        /// Skip running shipit.toml pre_build hooks
         #[arg(long)]
         no_hooks: bool,
         /// Extra arguments passed directly to `nsh run` (after `--`)
         #[arg(last = true)]
         args: Vec<String>,
     },
-    /// Build, sign, package, and optionally upload/notarize or install locally using the vault
+    /// Ship an NSH app (--channel ...) or deploy changed/selected services
     Ship {
-        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
-        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
-        platform: Vec<Platform>,
-        /// Signing channel (developer-id, app-store, adhoc, development)
+        /// Service name to deploy (services workspace)
+        service: Option<String>,
+        /// Show which services would be shipped without executing
+        #[arg(long)]
+        dry_run: bool,
+        /// Target Apple platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',')]
+        platform: Option<Vec<Platform>>,
+        /// Apple signing channel (developer-id, app-store, adhoc, development)
         #[arg(long, value_enum)]
-        channel: Channel,
+        channel: Option<Channel>,
         /// Upload App Store builds (.pkg / .ipa) to App Store Connect / TestFlight
         #[arg(long)]
         upload: bool,
-        /// Install the built package locally (/Applications on macOS, connected physical device on iOS)
+        /// Install the built Apple package locally (/Applications on macOS, connected iOS device)
         #[arg(long)]
         install: bool,
         /// Target iOS device name, UDID, or CoreDevice identifier (used with --install on iOS)
@@ -235,14 +422,14 @@ enum Commands {
         #[arg(long, alias = "inc-build")]
         bump_build: bool,
     },
-    /// Configure this repository's GitHub Actions shipping workflow
+    /// Configure NSH GitHub Actions workflow (--channel ...) or initialize services workspace tools/infra
     Setup {
-        /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
-        #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
-        platform: Vec<Platform>,
-        /// Signing channel (developer-id, app-store, adhoc)
+        /// Target Apple platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
+        #[arg(long, value_enum, value_delimiter = ',')]
+        platform: Option<Vec<Platform>>,
+        /// Apple signing channel (developer-id, app-store, adhoc)
         #[arg(long, value_enum)]
-        channel: Channel,
+        channel: Option<Channel>,
         /// Custom SSH private key file for CI read-only access to the private vault
         #[arg(long)]
         vault_key: Option<PathBuf>,
@@ -253,7 +440,40 @@ enum Commands {
         #[arg(long)]
         clean: bool,
     },
-    /// Regenerate shipping workflow without re-uploading secrets
+    /// Check locked tools, provider auth, and Terraform configuration
+    Doctor,
+    /// List services defined in shipit.toml
+    List,
+    /// Show services whose inputs differ from their last successful ship
+    Changed,
+    /// Run Terraform plan / service plan command
+    Plan { service: Option<String> },
+    /// Show status for services
+    Status { service: Option<String> },
+    /// Show logs for a service
+    Logs {
+        service: Option<String>,
+        #[arg(short = 'n', default_value_t = 60)]
+        lines: u16,
+    },
+    /// Restart a service
+    Restart { service: Option<String> },
+    /// Open SSH session for a service
+    Ssh { service: Option<String> },
+    /// Destroy a service and its Terraform resources
+    Destroy { service: String },
+    /// Manage locked workspace tools declared in shipit.lock
+    Tools {
+        #[arg(value_parser = ["list", "install", "update", "clean"])]
+        action: String,
+        tool: Option<String>,
+    },
+    /// Execute a command with locked workspace tools and provider environment variables
+    Exec {
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        argv: Vec<String>,
+    },
+    /// Regenerate NSH shipping workflow without re-uploading secrets
     Refresh {
         /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
@@ -262,12 +482,12 @@ enum Commands {
         #[arg(long, value_enum)]
         channel: Option<Channel>,
     },
-    /// Bump version, commit, tag, and push to trigger CI
+    /// Bump NSH app version, commit, tag, and push to trigger CI
     Release {
         /// vX.Y.Z, or major / minor / patch
         spec: String,
     },
-    /// Build, sign, notarize, or upload to App Store Connect. Only runs on GitHub Actions.
+    /// Build, sign, notarize, or upload NSH app to App Store Connect. Only runs on GitHub Actions.
     Ci {
         /// Target platform (macos or ios; comma-separated for multiple, e.g. macos,ios)
         #[arg(long, value_enum, value_delimiter = ',', default_values_t = [Platform::MacOs])]
@@ -288,45 +508,83 @@ enum Commands {
         #[arg(value_enum, default_value_t = Shell::Zsh)]
         shell: Shell,
     },
+    #[command(external_subcommand)]
+    Custom(Vec<String>),
 }
 
 #[derive(Subcommand)]
 enum AccountCommands {
-    /// Add an Apple developer account (clones an existing vault, or initializes an empty one)
+    /// Add an account backed by a private Git vault (accepts owner/repo or git URL)
     Add {
         /// Local account name (e.g. personal, work)
         name: String,
-        /// Private Git repository URL used as the vault
+        /// Private Git repository (owner/repo or full git URL)
         #[arg(long)]
         vault: String,
-        /// App Store Connect Issuer UUID (required when initializing a new empty vault)
+        /// Optional App Store Connect Issuer UUID (for Apple signing)
         #[arg(long)]
         issuer: Option<String>,
-        /// App Store Connect API key .p8 file (required when initializing a new empty vault)
+        /// Optional App Store Connect API key .p8 file (for Apple signing)
         #[arg(long)]
         key: Option<PathBuf>,
-        /// App Store Connect Key ID (inferred from AuthKey_<ID>.p8 if omitted)
+        /// Optional App Store Connect Key ID (inferred from AuthKey_<ID>.p8 if omitted)
         #[arg(long)]
         key_id: Option<String>,
-        /// 10-character Apple Team ID (required when initializing a new empty vault)
+        /// Optional 10-character Apple Team ID (auto-detected if omitted)
         #[arg(long)]
         team: Option<String>,
         /// Skip verifying credentials against App Store Connect API
         #[arg(long)]
         no_verify: bool,
     },
-    /// List configured Apple accounts
+    /// List configured accounts
     List,
-    /// Set the default Apple account
+    /// Set the default account
     Use {
         /// Account name
         name: String,
     },
+    /// Show the active account and vault URL
+    Status,
     /// Remove a local account entry (does not touch the remote vault)
     Remove {
         /// Account name
         name: String,
     },
+}
+
+#[derive(Subcommand)]
+enum VaultCommands {
+    /// Show local git status of the active vault
+    Status,
+    /// Pull latest changes from the remote vault
+    Sync,
+    /// Commit and push local vault changes to the remote repository
+    Backup,
+}
+
+#[derive(Subcommand)]
+enum SecretCommands {
+    /// List secret keys stored under `secrets/` in the vault
+    List,
+    /// Print raw secret bytes to stdout
+    Get { key: String },
+    /// Save a secret from piped stdin into the local vault
+    Set { key: String },
+    /// Import a file as a secret in the local vault
+    Import {
+        key: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Export a secret from the vault to a new local file
+    Export {
+        key: String,
+        #[arg(long)]
+        file: PathBuf,
+    },
+    /// Delete a secret from the local vault
+    Delete { key: String },
 }
 
 #[derive(Subcommand)]
@@ -352,7 +610,7 @@ enum CertCommands {
     },
     /// Revoke a certificate in App Store Connect by its ASC ID (also removes it from the vault)
     Revoke {
-        /// App Store Connect certificate ID (from `apple-ship cert list`)
+        /// App Store Connect certificate ID (from `cert list`)
         id: String,
     },
 }
@@ -408,14 +666,14 @@ mod tests {
 
     #[test]
     fn accepts_empty_dir_flag() {
-        let cli = Cli::try_parse_from(["apple-ship", "nsh-version", "--dir", ""]).unwrap();
+        let cli = Cli::try_parse_from(["shipit", "nsh-version", "--dir", ""]).unwrap();
         assert_eq!(cli.dir.as_deref(), Some(""));
     }
 
     #[test]
     fn ship_accepts_bump_build_and_alias() {
         let cli = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform",
             "ios",
@@ -431,14 +689,14 @@ mod tests {
                 bump_build,
                 ..
             } => {
-                assert_eq!(platform, vec![Platform::Ios]);
+                assert_eq!(platform, Some(vec![Platform::Ios]));
                 assert!(bump_build);
             }
             _ => panic!("expected Ship command"),
         }
 
         let cli_alias = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform",
             "ios",
@@ -454,9 +712,27 @@ mod tests {
     }
 
     #[test]
+    fn ship_parses_service_target_and_dry_run() {
+        let cli = Cli::try_parse_from(["shipit", "ship", "web", "--dry-run"]).unwrap();
+        match cli.command {
+            Commands::Ship {
+                service,
+                dry_run,
+                channel,
+                ..
+            } => {
+                assert_eq!(service.as_deref(), Some("web"));
+                assert!(dry_run);
+                assert_eq!(channel, None);
+            }
+            _ => panic!("expected Ship command"),
+        }
+    }
+
+    #[test]
     fn parses_comma_separated_platforms_across_commands() {
         let cli = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform=macos,ios",
             "--channel",
@@ -466,13 +742,13 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Ship { platform, .. } => {
-                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+                assert_eq!(platform, Some(vec![Platform::MacOs, Platform::Ios]));
             }
             _ => panic!("expected Ship command"),
         }
 
         let cli = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "setup",
             "--platform",
             "macos,ios",
@@ -482,12 +758,12 @@ mod tests {
         .unwrap();
         match cli.command {
             Commands::Setup { platform, .. } => {
-                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+                assert_eq!(platform, Some(vec![Platform::MacOs, Platform::Ios]));
             }
             _ => panic!("expected Setup command"),
         }
 
-        let cli = Cli::try_parse_from(["apple-ship", "refresh", "--platform=macos,ios"]).unwrap();
+        let cli = Cli::try_parse_from(["shipit", "refresh", "--platform=macos,ios"]).unwrap();
         match cli.command {
             Commands::Refresh { platform, .. } => {
                 assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
@@ -496,7 +772,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ci",
             "--platform=macos,ios",
             "--channel",
@@ -511,7 +787,7 @@ mod tests {
         }
 
         let cli = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "profile",
             "sync",
             "--platform=macos,ios",
@@ -529,7 +805,7 @@ mod tests {
         }
 
         let cli =
-            Cli::try_parse_from(["apple-ship", "profile", "list", "--platform=macos,ios"]).unwrap();
+            Cli::try_parse_from(["shipit", "profile", "list", "--platform=macos,ios"]).unwrap();
         match cli.command {
             Commands::Profile {
                 command: ProfileCommands::List { platform },
@@ -543,14 +819,19 @@ mod tests {
     #[test]
     fn default_platforms_and_repeated_flags_work() {
         let ship_default =
-            Cli::try_parse_from(["apple-ship", "ship", "--channel", "developer-id"]).unwrap();
+            Cli::try_parse_from(["shipit", "ship", "--channel", "developer-id"]).unwrap();
         match ship_default.command {
-            Commands::Ship { platform, .. } => assert_eq!(platform, vec![Platform::MacOs]),
+            Commands::Ship {
+                platform, channel, ..
+            } => {
+                assert_eq!(platform, None);
+                assert_eq!(channel, Some(Channel::DeveloperId));
+            }
             _ => panic!("expected Ship command"),
         }
 
         let repeated = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform",
             "macos",
@@ -562,19 +843,16 @@ mod tests {
         .unwrap();
         match repeated.command {
             Commands::Ship { platform, .. } => {
-                assert_eq!(platform, vec![Platform::MacOs, Platform::Ios]);
+                assert_eq!(platform, Some(vec![Platform::MacOs, Platform::Ios]));
             }
             _ => panic!("expected Ship command"),
         }
 
         // profile sync still requires --platform
-        assert!(
-            Cli::try_parse_from(["apple-ship", "profile", "sync", "--channel", "app-store"])
-                .is_err()
-        );
+        assert!(Cli::try_parse_from(["shipit", "profile", "sync", "--channel", "app-store"]).is_err());
         // invalid / empty --platform values are rejected
         assert!(Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform=",
             "--channel",
@@ -582,7 +860,7 @@ mod tests {
         ])
         .is_err());
         assert!(Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform=macos,invalid",
             "--channel",
@@ -594,7 +872,7 @@ mod tests {
     #[test]
     fn ship_accepts_install_and_device_flags() {
         let cli = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform",
             "macos",
@@ -614,7 +892,7 @@ mod tests {
         }
 
         let cli_ios = Cli::try_parse_from([
-            "apple-ship",
+            "shipit",
             "ship",
             "--platform",
             "ios",
@@ -632,11 +910,22 @@ mod tests {
                 device,
                 ..
             } => {
-                assert_eq!(platform, vec![Platform::Ios]);
+                assert_eq!(platform, Some(vec![Platform::Ios]));
                 assert!(install);
                 assert_eq!(device.as_deref(), Some("My iPhone"));
             }
             _ => panic!("expected Ship command"),
+        }
+    }
+
+    #[test]
+    fn parses_external_service_custom_subcommand() {
+        let cli = Cli::try_parse_from(["shipit", "web", "greet", "--flag", "hello"]).unwrap();
+        match cli.command {
+            Commands::Custom(args) => {
+                assert_eq!(args, vec!["web", "greet", "--flag", "hello"]);
+            }
+            _ => panic!("expected Custom command"),
         }
     }
 }

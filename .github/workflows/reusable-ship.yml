@@ -1,4 +1,4 @@
-name: Reusable Apple Ship
+name: Reusable Shipit
 
 on:
   workflow_call:
@@ -47,13 +47,13 @@ jobs:
       inputs.platform == 'macos'
     runs-on: macos-latest
     concurrency:
-      group: apple-ship-cache-${{ github.workflow }}-${{ github.ref }}
+      group: shipit-cache-${{ github.workflow }}-${{ github.ref }}
       cancel-in-progress: true
     steps:
       - name: Validate app kind
         if: inputs.kind != '' && inputs.kind != 'nsh'
         run: |
-          echo "::error::Unsupported app kind '${{ inputs.kind }}': apple-ship only supports NSH apps."
+          echo "::error::Unsupported app kind '${{ inputs.kind }}': shipit only supports NSH apps."
           exit 1
 
       - uses: actions/checkout@v7
@@ -77,20 +77,20 @@ jobs:
             nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
             nsh-build-${{ runner.os }}-${{ runner.arch }}-macos${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
-      - name: Install apple-ship
+      - name: Install shipit
         if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
-        run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
+        run: cargo install shipit --git https://github.com/meritozh/shipit --locked
 
       - name: Resolve NSH version
         id: nsh-ver
         if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
         env:
           INPUT_NSH_VERSION: ${{ inputs.nsh-version }}
-          APPLE_SHIP_DIR: ${{ inputs.dir }}
+          SHIPIT_DIR: ${{ inputs.dir }}
         run: |
           NSH_VER="$INPUT_NSH_VERSION"
           if [ -z "$NSH_VER" ]; then
-            NSH_VER="$(apple-ship nsh-version)"
+            NSH_VER="$(shipit nsh-version)"
           fi
           if [ -z "$NSH_VER" ] || [ "$NSH_VER" = "latest" ]; then
             NSH_VER="stable"
@@ -106,9 +106,9 @@ jobs:
       - name: Warm Rust build cache
         if: steps.rust-cache.outputs.cache-hit != 'true' || steps.nsh-cache.outputs.cache-hit != 'true'
         env:
-          APPLE_SHIP_DIR: ${{ inputs.dir }}
+          SHIPIT_DIR: ${{ inputs.dir }}
           GH_TOKEN: ${{ github.token }}
-        run: apple-ship warm-cache
+        run: shipit warm-cache
 
   ship:
     name: Ship ${{ inputs.platform }}
@@ -118,12 +118,12 @@ jobs:
     env:
       PLATFORM: ${{ inputs.platform }}
       CHANNEL: ${{ inputs.channel }}
-      APPLE_SHIP_DIR: ${{ inputs.dir }}
+      SHIPIT_DIR: ${{ inputs.dir }}
     steps:
       - name: Validate app kind
         if: inputs.kind != '' && inputs.kind != 'nsh'
         run: |
-          echo "::error::Unsupported app kind '${{ inputs.kind }}': apple-ship only supports NSH apps."
+          echo "::error::Unsupported app kind '${{ inputs.kind }}': shipit only supports NSH apps."
           exit 1
 
       - uses: actions/checkout@v7
@@ -161,8 +161,8 @@ jobs:
             nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-${{ inputs.nsh-version || 'auto' }}-
             nsh-build-${{ runner.os }}-${{ runner.arch }}-${{ inputs.platform }}${{ inputs.dir != '' && format('-{0}', inputs.dir) || '' }}-
 
-      - name: Install apple-ship
-        run: cargo install apple-ship --git https://github.com/meritozh/apple-ship --locked
+      - name: Install shipit
+        run: cargo install shipit --git https://github.com/meritozh/shipit --locked
 
       - name: Resolve NSH version
         id: nsh-ver
@@ -171,7 +171,7 @@ jobs:
         run: |
           NSH_VER="$INPUT_NSH_VERSION"
           if [ -z "$NSH_VER" ]; then
-            NSH_VER="$(apple-ship nsh-version)"
+            NSH_VER="$(shipit nsh-version)"
           fi
           if [ -z "$NSH_VER" ] || [ "$NSH_VER" = "latest" ]; then
             NSH_VER="stable"
@@ -187,11 +187,11 @@ jobs:
       - name: Ship
         id: ship
         env:
-          APPLE_VAULT_REPO: ${{ secrets.APPLE_VAULT_REPO }}
-          APPLE_VAULT_KEY: ${{ secrets.APPLE_VAULT_KEY }}
+          SHIPIT_VAULT_REPO: ${{ secrets.SHIPIT_VAULT_REPO }}
+          SHIPIT_VAULT_KEY: ${{ secrets.SHIPIT_VAULT_KEY }}
           NSH_UPDATER_KEY: ${{ secrets.NSH_UPDATER_KEY }}
           GH_TOKEN: ${{ github.token }}
-        run: apple-ship ci --platform "$PLATFORM" --channel "$CHANNEL"
+        run: shipit ci --platform "$PLATFORM" --channel "$CHANNEL"
 
       - name: Upload artifact
         uses: actions/upload-artifact@v7

@@ -1,4 +1,5 @@
 pub mod account;
+pub mod auth;
 pub mod cert;
 pub mod ci;
 pub mod dev;
@@ -6,5 +7,8 @@ pub mod device;
 pub mod profile;
 pub mod refresh;
 pub mod release;
+pub mod secret;
+pub mod service;
 pub mod setup;
 pub mod ship;
+pub mod vault;

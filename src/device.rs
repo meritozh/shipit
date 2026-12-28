@@ -41,7 +41,7 @@ impl LocalDevice {
 
 pub fn list_physical_ios_devices() -> Result<Vec<LocalDevice>> {
     let tmp =
-        std::env::temp_dir().join(format!("apple-ship-devicectl-{}.json", std::process::id()));
+        std::env::temp_dir().join(format!("shipit-devicectl-{}.json", std::process::id()));
     let _ = fs::remove_file(&tmp);
     let output = Command::new("xcrun")
         .args(["devicectl", "list", "devices", "--json-output"])

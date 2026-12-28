@@ -1,13 +1,16 @@
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 
+use crate::account;
 use crate::asc::AscClient;
 use crate::cert::CertRole;
+use crate::github;
 
 pub const VAULT_MANIFEST_FILE: &str = "vault.toml";
 
@@ -71,15 +74,88 @@ impl Drop for Vault {
     }
 }
 
+/// Normalize `owner/repo` shorthand into a GitHub HTTPS git URL while leaving full URLs
+/// and local paths untouched.
+pub fn normalize_vault_url(input: &str) -> String {
+    let trimmed = input.trim();
+    if !trimmed.contains("://")
+        && !trimmed.contains(':')
+        && !Path::new(trimmed).exists()
+        && trimmed.split('/').count() == 2
+    {
+        let (owner, repo) = trimmed.split_once('/').unwrap();
+        let repo_clean = repo.trim_end_matches(".git");
+        if account::validate_name(owner).is_ok() && account::validate_name(repo_clean).is_ok() {
+            return format!("https://github.com/{owner}/{repo_clean}.git");
+        }
+    }
+    trimmed.to_string()
+}
+
+/// If `url` points to a GitHub repository, verify via `gh` that the repository is PRIVATE.
+pub fn ensure_private_github_vault(url: &str) -> Result<()> {
+    let Some(slug) = github::parse_github_repo_slug(url) else {
+        return Ok(());
+    };
+    let output = Command::new("gh")
+        .args([
+            "repo",
+            "view",
+            &slug,
+            "--json",
+            "visibility",
+            "--jq",
+            ".visibility",
+        ])
+        .output()
+        .with_context(|| format!("failed to verify GitHub visibility for vault {slug}"))?;
+    if !output.status.success() {
+        bail!(
+            "failed to verify vault visibility for {slug}: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+    let visibility = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    ensure!(
+        visibility == "PRIVATE",
+        "vault {slug} must be PRIVATE (got {visibility})"
+    );
+    Ok(())
+}
+
+fn atomic_write(path: &Path, data: &[u8]) -> Result<()> {
+    let dir = path.parent().context("missing parent directory")?;
+    fs::create_dir_all(dir)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
+    tmp.write_all(data)?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 impl Vault {
-    /// Open or clone a vault using the host's default git credentials.
+    /// Open or clone a vault using the host's git credentials and sync from remote.
     pub fn open(url: &str, cache_dir: &Path) -> Result<Self> {
         let vault = Self {
-            url: url.to_string(),
+            url: normalize_vault_url(url),
             dir: cache_dir.to_path_buf(),
             ssh_key_file: None,
         };
         vault.sync_from_remote()?;
+        Ok(vault)
+    }
+
+    /// Open an already-synced local vault without contacting the remote.
+    pub fn open_local(url: &str, cache_dir: &Path) -> Result<Self> {
+        let vault = Self {
+            url: normalize_vault_url(url),
+            dir: cache_dir.to_path_buf(),
+            ssh_key_file: None,
+        };
+        ensure!(
+            vault.dir.is_dir(),
+            "vault not synced at {}; run `shipit vault sync` first",
+            vault.dir.display()
+        );
         Ok(vault)
     }
 
@@ -89,7 +165,7 @@ impl Vault {
             .map(PathBuf::from)
             .unwrap_or_else(|_| std::env::temp_dir());
         fs::create_dir_all(&tmp)?;
-        let key_path = tmp.join(format!("apple-ship-vault-key-{}", std::process::id()));
+        let key_path = tmp.join(format!("shipit-vault-key-{}", std::process::id()));
         let mut normalized = ssh_key_pem.trim().to_string();
         normalized.push('\n');
         fs::write(&key_path, normalized)?;
@@ -98,7 +174,7 @@ impl Vault {
         fs::set_permissions(&key_path, perms)?;
 
         let vault = Self {
-            url: url.to_string(),
+            url: normalize_vault_url(url),
             dir: cache_dir.to_path_buf(),
             ssh_key_file: Some(key_path),
         };
@@ -110,11 +186,6 @@ impl Vault {
         &self.url
     }
 
-    #[allow(dead_code)]
-    pub fn dir(&self) -> &Path {
-        &self.dir
-    }
-
     pub fn is_initialized(&self) -> bool {
         self.dir.join(VAULT_MANIFEST_FILE).is_file()
     }
@@ -123,8 +194,8 @@ impl Vault {
         let path = self.dir.join(VAULT_MANIFEST_FILE);
         let text = fs::read_to_string(&path).with_context(|| {
             format!(
-                "vault at {} is not initialized (missing {VAULT_MANIFEST_FILE})",
-                self.dir.display()
+                "Apple credentials not configured in vault ({} missing). Run `shipit auth login apple --issuer <UUID> --key <AuthKey.p8>` first.",
+                path.display()
             )
         })?;
         toml::from_str(&text)
@@ -140,10 +211,9 @@ impl Vault {
     ) -> Result<VaultManifest> {
         let asc_rel = format!("asc/AuthKey_{api_key_id}.p8");
         let asc_path = self.dir.join(&asc_rel);
-        fs::create_dir_all(asc_path.parent().unwrap())?;
         let mut content = p8_pem.trim().to_string();
         content.push('\n');
-        fs::write(&asc_path, content)?;
+        atomic_write(&asc_path, content.as_bytes())?;
 
         let manifest = VaultManifest {
             version: 1,
@@ -153,7 +223,7 @@ impl Vault {
             api_key_path: asc_rel,
         };
         let toml_text = toml::to_string_pretty(&manifest)?;
-        fs::write(self.dir.join(VAULT_MANIFEST_FILE), toml_text)?;
+        atomic_write(&self.dir.join(VAULT_MANIFEST_FILE), toml_text.as_bytes())?;
         Ok(manifest)
     }
 
@@ -165,7 +235,7 @@ impl Vault {
         }
         manifest.team_id = new_team_id.to_string();
         let toml_text = toml::to_string_pretty(&manifest)?;
-        fs::write(self.dir.join(VAULT_MANIFEST_FILE), toml_text)?;
+        atomic_write(&self.dir.join(VAULT_MANIFEST_FILE), toml_text.as_bytes())?;
         Ok(true)
     }
 
@@ -199,10 +269,10 @@ impl Vault {
         fs::create_dir_all(&dir)?;
         let p12_path = dir.join(format!("{}.p12", meta.serial));
         let meta_path = dir.join(format!("{}.json", meta.serial));
-        fs::write(&p12_path, p12_bytes)?;
+        atomic_write(&p12_path, p12_bytes)?;
         let mut json = serde_json::to_string_pretty(meta)?;
         json.push('\n');
-        fs::write(&meta_path, json)?;
+        atomic_write(&meta_path, json.as_bytes())?;
         Ok(p12_path)
     }
 
@@ -248,10 +318,10 @@ impl Vault {
         fs::create_dir_all(&dir)?;
         let profile_path = dir.join(&meta.filename);
         let meta_path = dir.join(format!("{}.json", meta.bundle_id));
-        fs::write(&profile_path, profile_bytes)?;
+        atomic_write(&profile_path, profile_bytes)?;
         let mut json = serde_json::to_string_pretty(meta)?;
         json.push('\n');
-        fs::write(&meta_path, json)?;
+        atomic_write(&meta_path, json.as_bytes())?;
         Ok(profile_path)
     }
 
@@ -290,6 +360,87 @@ impl Vault {
         Ok(profiles)
     }
 
+    // --- Generic secret storage (`secrets/<key>`) ---
+
+    fn secret_path(&self, key: &str) -> Result<PathBuf> {
+        let p = Path::new(key);
+        ensure!(
+            !p.as_os_str().is_empty()
+                && p.components()
+                    .all(|c| matches!(c, Component::Normal(x) if x != ".git" && x != ".local")),
+            "invalid secret key `{key}`: expected a clean relative path"
+        );
+        let mut path = self.dir.join("secrets");
+        ensure!(!path.is_symlink(), "invalid vault secrets directory");
+        for part in key.split('/') {
+            account::validate_name(part)?;
+            path.push(part);
+            ensure!(!path.is_symlink(), "symlink not allowed in vault secrets");
+        }
+        Ok(path)
+    }
+
+    pub fn read_secret(&self, key: &str) -> Result<Vec<u8>> {
+        let path = self.secret_path(key)?;
+        fs::read(&path).with_context(|| format!("missing secret `{key}` in vault"))
+    }
+
+    pub fn write_secret(&self, key: &str, data: &[u8]) -> Result<()> {
+        ensure!(!data.is_empty(), "empty secret");
+        atomic_write(&self.secret_path(key)?, data)
+    }
+
+    pub fn delete_secret(&self, key: &str) -> Result<bool> {
+        let path = self.secret_path(key)?;
+        if path.exists() {
+            fs::remove_file(path)?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    pub fn list_secrets(&self) -> Result<Vec<String>> {
+        let secrets_root = self.dir.join("secrets");
+        if !secrets_root.is_dir() {
+            return Ok(Vec::new());
+        }
+        let out = self.git_output(&[
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "--",
+            "secrets",
+        ])?;
+        let mut keys: Vec<String> = out
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.strip_prefix("secrets/").unwrap_or(l).to_string())
+            .collect();
+        keys.sort();
+        keys.dedup();
+        Ok(keys)
+    }
+
+    // --- Git lifecycle ---
+
+    pub fn status(&self) -> Result<String> {
+        self.git_output(&["status", "--short", "--branch"])
+    }
+
+    pub fn sync(&self) -> Result<()> {
+        self.sync_from_remote()
+    }
+
+    /// Pull latest changes, commit any local vault modifications, and push to origin.
+    /// Returns true if a new commit was pushed.
+    pub fn backup(&self, message: &str) -> Result<bool> {
+        self.sync_from_remote()?;
+        self.commit_and_push(message)
+    }
+
     /// Stage all changes, commit if dirty, and push to origin. Returns true if a commit was pushed.
     pub fn commit_and_push(&self, message: &str) -> Result<bool> {
         let status = self.git_output(&["status", "--porcelain"])?;
@@ -310,12 +461,7 @@ impl Vault {
 
         let mut commit_args: Vec<&str> = Vec::new();
         if !self.has_git_identity() {
-            commit_args.extend([
-                "-c",
-                "user.name=apple-ship",
-                "-c",
-                "user.email=apple-ship@local",
-            ]);
+            commit_args.extend(["-c", "user.name=shipit", "-c", "user.email=shipit@local"]);
         }
         commit_args.extend(["commit", "-m", message]);
         self.git_run(&commit_args)?;
@@ -417,6 +563,13 @@ impl Vault {
                     "ssh -i '{escaped}' -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
                 ),
             );
+        } else if self.url.starts_with("https://github.com/") {
+            cmd.args([
+                "-c",
+                "credential.https://github.com.helper=",
+                "-c",
+                "credential.https://github.com.helper=!gh auth git-credential",
+            ]);
         }
         cmd
     }
@@ -506,6 +659,22 @@ mod tests {
     }
 
     #[test]
+    fn normalizes_github_shorthand_and_preserves_urls() {
+        assert_eq!(
+            normalize_vault_url("meritozh/shipit-vault"),
+            "https://github.com/meritozh/shipit-vault.git"
+        );
+        assert_eq!(
+            normalize_vault_url("git@github.com:meritozh/shipit-vault.git"),
+            "git@github.com:meritozh/shipit-vault.git"
+        );
+        assert_eq!(
+            normalize_vault_url("https://github.com/meritozh/shipit-vault.git"),
+            "https://github.com/meritozh/shipit-vault.git"
+        );
+    }
+
+    #[test]
     fn initializes_empty_vault_and_syncs_across_clones() {
         let tmp = tempdir().unwrap();
         let remote = tmp.path().join("vault.git");
@@ -538,10 +707,10 @@ mod tests {
     }
 
     #[test]
-    fn stores_and_lists_certs_and_profiles() {
+    fn stores_apple_assets_and_service_secrets_in_same_vault() {
         let tmp = tempdir().unwrap();
         let remote = tmp.path().join("vault.git");
-        init_bare_repo(&remote);
+        init_bare_repo_branch(&remote, "main");
         let remote_url = remote.to_string_lossy().to_string();
 
         let cache1 = tmp.path().join("clone1");
@@ -567,13 +736,18 @@ mod tests {
             profile_type: "IOS_APP_STORE".into(),
             asc_id: "PROF1".into(),
             uuid: "uuid-1".into(),
-            name: "apple-ship ios app-store com.demo.app".into(),
+            name: "shipit ios app-store com.demo.app".into(),
             cert_serials: vec!["AABBCCDD".into()],
             expires_at: Some("2027-06-01T00:00:00Z".into()),
             filename: "com.demo.app.mobileprovision".into(),
         };
         v1.put_profile(&prof_meta, b"fake-profile-bytes").unwrap();
-        v1.commit_and_push("add cert and profile").unwrap();
+        v1.write_secret("providers/cloudflare/api-token", b"cf-secret\n")
+            .unwrap();
+        v1.write_secret("web/config", b"k=v\n").unwrap();
+        assert!(v1.write_secret("../escape", b"bad").is_err());
+        assert!(v1.write_secret("empty", b"").is_err());
+        v1.commit_and_push("add apple assets and secrets").unwrap();
 
         let cache2 = tmp.path().join("clone2");
         let v2 = Vault::open(&remote_url, &cache2).unwrap();
@@ -589,5 +763,16 @@ mod tests {
             fs::read(&profiles[0].profile_path).unwrap(),
             b"fake-profile-bytes"
         );
+
+        assert_eq!(
+            v2.list_secrets().unwrap(),
+            vec!["providers/cloudflare/api-token", "web/config"]
+        );
+        assert_eq!(
+            v2.read_secret("providers/cloudflare/api-token").unwrap(),
+            b"cf-secret\n"
+        );
+        assert!(v2.delete_secret("web/config").unwrap());
+        assert!(!v2.delete_secret("web/config").unwrap());
     }
 }

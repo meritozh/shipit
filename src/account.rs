@@ -22,45 +22,58 @@ pub struct AccountEntry {
 
 pub fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
-        bail!("account name cannot be empty");
+        bail!("name cannot be empty");
     }
-    if name.starts_with('.') || name.contains("..") {
-        bail!("invalid account name `{name}`");
+    if name.starts_with(['.', '-']) || name.contains("..") {
+        bail!("invalid name `{name}`");
     }
     if !name
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     {
         bail!(
-            "invalid account name `{name}`: only ASCII letters, digits, '-', '_', and '.' are allowed"
+            "invalid name `{name}`: only ASCII letters, digits, '-', '_', and '.' are allowed"
         );
     }
     Ok(())
 }
 
 pub fn config_dir() -> Result<PathBuf> {
-    if let Ok(override_dir) = env::var("APPLE_SHIP_CONFIG_DIR") {
-        if !override_dir.trim().is_empty() {
-            return Ok(PathBuf::from(override_dir));
-        }
+    let cfg_override = env::var("SHIPIT_CONFIG_DIR").ok();
+    let home_override = env::var("SHIPIT_HOME").ok();
+    resolve_config_dir(cfg_override.as_deref(), home_override.as_deref(), home_dir)
+}
+
+fn resolve_config_dir<F>(
+    cfg_override: Option<&str>,
+    home_override: Option<&str>,
+    home: F,
+) -> Result<PathBuf>
+where
+    F: FnOnce() -> Result<PathBuf>,
+{
+    if let Some(dir) = cfg_override.filter(|s| !s.trim().is_empty()) {
+        return Ok(PathBuf::from(dir));
     }
-    let home = home_dir()?;
-    Ok(home.join(".config/apple-ship"))
+    if let Some(dir) = home_override.filter(|s| !s.trim().is_empty()) {
+        return Ok(PathBuf::from(dir));
+    }
+    Ok(home()?.join(".config/shipit"))
 }
 
 pub fn vault_dir() -> Result<PathBuf> {
-    let vault_override = env::var("APPLE_SHIP_VAULT_DIR").ok();
-    let cache_override = env::var("APPLE_SHIP_CACHE_DIR").ok();
+    let vault_override = env::var("SHIPIT_VAULT_DIR").ok();
+    let home_override = env::var("SHIPIT_HOME").ok();
     resolve_vault_dir(
         vault_override.as_deref(),
-        cache_override.as_deref(),
+        home_override.as_deref(),
         home_dir,
     )
 }
 
 fn resolve_vault_dir<F>(
     vault_override: Option<&str>,
-    cache_override: Option<&str>,
+    home_override: Option<&str>,
     home: F,
 ) -> Result<PathBuf>
 where
@@ -69,10 +82,10 @@ where
     if let Some(override_dir) = vault_override.filter(|s| !s.trim().is_empty()) {
         return Ok(PathBuf::from(override_dir));
     }
-    if let Some(override_dir) = cache_override.filter(|s| !s.trim().is_empty()) {
+    if let Some(override_dir) = home_override.filter(|s| !s.trim().is_empty()) {
         return Ok(PathBuf::from(override_dir).join("vaults"));
     }
-    Ok(home()?.join(".vault/apple-ship"))
+    Ok(home()?.join(".vault/shipit"))
 }
 
 fn home_dir() -> Result<PathBuf> {
@@ -123,7 +136,7 @@ pub fn save_config_at(path: &Path, cfg: &AccountsConfig) -> Result<()> {
 
 pub fn resolve_account(requested: Option<&str>) -> Result<(String, AccountEntry)> {
     let cfg = load_config()?;
-    let env_override = env::var("APPLE_SHIP_ACCOUNT")
+    let env_override = env::var("SHIPIT_ACCOUNT")
         .ok()
         .filter(|s| !s.trim().is_empty());
     let wanted = requested
@@ -139,14 +152,14 @@ pub fn resolve_account_from(
 ) -> Result<(String, AccountEntry)> {
     if cfg.accounts.is_empty() {
         bail!(
-            "no Apple accounts configured. Run `apple-ship account add <name> --vault <git-url>` first."
+            "no accounts configured. Run `shipit account add <name> --vault <repo-or-url>` first."
         );
     }
     let name = match wanted {
         Some(name) => name.to_string(),
         None if cfg.accounts.len() == 1 => cfg.accounts.keys().next().unwrap().clone(),
         None => bail!(
-            "multiple accounts configured ({}) and no default is set. Run `apple-ship account use <name>` or pass --account.",
+            "multiple accounts configured ({}) and no default is set. Run `shipit account use <name>` or pass --account.",
             cfg.accounts.keys().cloned().collect::<Vec<_>>().join(", ")
         ),
     };
@@ -166,6 +179,13 @@ pub fn open_vault(requested: Option<&str>) -> Result<(String, Vault)> {
     Ok((name, vault))
 }
 
+pub fn open_vault_local(requested: Option<&str>) -> Result<(String, Vault)> {
+    let (name, entry) = resolve_account(requested)?;
+    let dir = vault_cache_dir(&name)?;
+    let vault = Vault::open_local(&entry.vault, &dir)?;
+    Ok((name, vault))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -178,6 +198,7 @@ mod tests {
         assert!(validate_name("").is_err());
         assert!(validate_name("../escape").is_err());
         assert!(validate_name(".hidden").is_err());
+        assert!(validate_name("-flag").is_err());
         assert!(validate_name("bad/name").is_err());
         assert!(validate_name("bad name").is_err());
     }
@@ -218,19 +239,32 @@ mod tests {
     }
 
     #[test]
-    fn resolves_default_vault_dir_and_overrides() {
+    fn resolves_default_config_and_vault_dirs_and_overrides() {
         let home = || Ok(PathBuf::from("/Users/test"));
         assert_eq!(
-            resolve_vault_dir(None, None, home).unwrap(),
-            PathBuf::from("/Users/test/.vault/apple-ship")
+            resolve_config_dir(None, None, home).unwrap(),
+            PathBuf::from("/Users/test/.config/shipit")
         );
         assert_eq!(
-            resolve_vault_dir(Some("/custom/vaults"), Some("/legacy/cache"), home).unwrap(),
+            resolve_config_dir(Some("/custom/cfg"), Some("/custom/home"), home).unwrap(),
+            PathBuf::from("/custom/cfg")
+        );
+        assert_eq!(
+            resolve_config_dir(None, Some("/custom/home"), home).unwrap(),
+            PathBuf::from("/custom/home")
+        );
+
+        assert_eq!(
+            resolve_vault_dir(None, None, home).unwrap(),
+            PathBuf::from("/Users/test/.vault/shipit")
+        );
+        assert_eq!(
+            resolve_vault_dir(Some("/custom/vaults"), Some("/custom/home"), home).unwrap(),
             PathBuf::from("/custom/vaults")
         );
         assert_eq!(
-            resolve_vault_dir(None, Some("/legacy/cache"), home).unwrap(),
-            PathBuf::from("/legacy/cache/vaults")
+            resolve_vault_dir(None, Some("/custom/home"), home).unwrap(),
+            PathBuf::from("/custom/home/vaults")
         );
     }
 }

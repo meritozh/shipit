@@ -85,7 +85,7 @@ pub fn create_dmg(app: &Path, dmg: &Path, volume_name: &str) -> Result<()> {
         fs::remove_file(dmg)?;
     }
 
-    let staging = TempDirGuard::create("apple-ship-dmg")?;
+    let staging = TempDirGuard::create("shipit-dmg")?;
     let staged_app = staging.path().join(app_name);
     macos::run(
         "ditto",
